@@ -61,7 +61,7 @@ python scripts/build_windows.py
 
 ## 遠端自動更新與發佈新版本
 
-本工具內建 GitHub Releases 遠端更新檢查（預設倉庫 `Gintokiollos/AIWORK`，可於 `.env` 以 `UPDATE_REPO` 調整）：
+本工具內建 GitHub Releases 遠端更新檢查（預設倉庫 `triomate/AIWORK`，可於 `.env` 以 `UPDATE_REPO` 調整）：
 1. 修改 `core/version.py` 中的 `APP_VERSION`（例如改為 `"1.0.1"`）並提交至 `main`。
 2. 推送版本標籤觸發 GitHub Actions 自動打包與發佈：
    ```powershell

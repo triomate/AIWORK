@@ -64,7 +64,7 @@ def test_check_download_extract_and_updater_script(tmp_path: Path) -> None:
             return
 
         def do_GET(self):  # noqa: N802
-            if self.path == "/repos/Gintokiollos/AIWORK/releases/latest":
+            if self.path == "/repos/triomate/AIWORK/releases/latest":
                 if state["mode"] == "404":
                     self.send_response(404)
                     self.end_headers()
@@ -74,7 +74,7 @@ def test_check_download_extract_and_updater_script(tmp_path: Path) -> None:
                     "tag_name": tag,
                     "name": f"AIWORK {tag}",
                     "body": "- 新增遠端一鍵更新\n- 修正多項細節",
-                    "html_url": f"https://github.com/Gintokiollos/AIWORK/releases/tag/{tag}",
+                    "html_url": f"https://github.com/triomate/AIWORK/releases/tag/{tag}",
                     "published_at": "2026-12-22T06:00:00Z",
                     "assets": [
                         {
@@ -111,7 +111,7 @@ def test_check_download_extract_and_updater_script(tmp_path: Path) -> None:
     thread.start()
     try:
         api_base = f"http://127.0.0.1:{port}"
-        has_upd, msg, rel = check_for_update("Gintokiollos/AIWORK", current_version="1.0.0", api_base=api_base)
+        has_upd, msg, rel = check_for_update("triomate/AIWORK", current_version="1.0.0", api_base=api_base)
         assert has_upd is True
         assert rel is not None
         assert rel.version == "1.2.0"
@@ -146,12 +146,12 @@ def test_check_download_extract_and_updater_script(tmp_path: Path) -> None:
 
         # Same version -> no update
         state["mode"] = "same"
-        has_same, _, _ = check_for_update("Gintokiollos/AIWORK", current_version="1.0.0", api_base=api_base)
+        has_same, _, _ = check_for_update("triomate/AIWORK", current_version="1.0.0", api_base=api_base)
         assert has_same is False
 
         # 404 (no releases yet) -> graceful False
         state["mode"] = "404"
-        has_404, msg_404, rel_404 = check_for_update("Gintokiollos/AIWORK", current_version="1.0.0", api_base=api_base)
+        has_404, msg_404, rel_404 = check_for_update("triomate/AIWORK", current_version="1.0.0", api_base=api_base)
         assert has_404 is False
         assert rel_404 is None
         assert "最新" in msg_404
@@ -186,9 +186,9 @@ def test_main_window_shows_update_button_only_when_release_available(tmp_path: P
             tag_name="v1.1.0",
             title="AIWORK v1.1.0",
             notes="新增功能",
-            html_url="https://github.com/Gintokiollos/AIWORK/releases/tag/v1.1.0",
+            html_url="https://github.com/triomate/AIWORK/releases/tag/v1.1.0",
             asset_name="AIWORK-Windows-v1.1.0.zip",
-            asset_url="https://github.com/Gintokiollos/AIWORK/releases/download/v1.1.0/AIWORK-Windows-v1.1.0.zip",
+            asset_url="https://github.com/triomate/AIWORK/releases/download/v1.1.0/AIWORK-Windows-v1.1.0.zip",
             asset_size=50 * 1024 * 1024,
         )
         win._on_update_check_done(silent=True, result=(True, "發現新版本 v1.1.0", rel))
@@ -236,18 +236,18 @@ def test_private_repo_token_and_cross_host_redirect_strips_auth(tmp_path: Path) 
                 self.send_response(404)
                 self.end_headers()
                 return
-            if self.path == "/repos/Gintokiollos/AIWORK/releases/latest":
+            if self.path == "/repos/triomate/AIWORK/releases/latest":
                 api_base = f"http://127.0.0.1:{self.server.server_port}"
                 payload = {
                     "tag_name": "v1.2.0",
                     "name": "AIWORK v1.2.0",
                     "body": "Private release",
-                    "html_url": "https://github.com/Gintokiollos/AIWORK/releases/tag/v1.2.0",
+                    "html_url": "https://github.com/triomate/AIWORK/releases/tag/v1.2.0",
                     "assets": [
                         {
                             "name": "AIWORK-Windows-v1.2.0.zip",
-                            "url": f"{api_base}/repos/Gintokiollos/AIWORK/releases/assets/999",
-                            "browser_download_url": "https://github.com/Gintokiollos/AIWORK/releases/download/v1.2.0/AIWORK-Windows-v1.2.0.zip",
+                            "url": f"{api_base}/repos/triomate/AIWORK/releases/assets/999",
+                            "browser_download_url": "https://github.com/triomate/AIWORK/releases/download/v1.2.0/AIWORK-Windows-v1.2.0.zip",
                             "size": len(zip_bytes),
                         }
                     ],
@@ -258,7 +258,7 @@ def test_private_repo_token_and_cross_host_redirect_strips_auth(tmp_path: Path) 
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
-            elif self.path == "/repos/Gintokiollos/AIWORK/releases/assets/999":
+            elif self.path == "/repos/triomate/AIWORK/releases/assets/999":
                 assert self.headers.get("Accept") == "application/octet-stream"
                 # Redirect to separate CDN origin (different port => different netloc)
                 self.send_response(302)
@@ -274,13 +274,13 @@ def test_private_repo_token_and_cross_host_redirect_strips_auth(tmp_path: Path) 
     try:
         api_base = f"http://127.0.0.1:{gh_port}"
         # Without token -> 404 with private-repo hint
-        has_no_tok, msg_no_tok, _ = check_for_update("Gintokiollos/AIWORK", "1.0.0", api_base=api_base, token="")
+        has_no_tok, msg_no_tok, _ = check_for_update("triomate/AIWORK", "1.0.0", api_base=api_base, token="")
         assert has_no_tok is False
         assert "私有倉庫" in msg_no_tok
 
         # With token -> finds private release & downloads via API asset endpoint -> CDN redirect with Authorization stripped!
         has_ok, _, rel = check_for_update(
-            "Gintokiollos/AIWORK", "1.0.0", api_base=api_base, token="github_pat_readonly_123"
+            "triomate/AIWORK", "1.0.0", api_base=api_base, token="github_pat_readonly_123"
         )
         assert has_ok is True
         assert rel is not None
@@ -334,7 +334,7 @@ def test_main_window_in_app_update_worker_end_to_end(tmp_path: Path, monkeypatch
             tag_name="v1.0.4",
             title="AIWORK v1.0.4",
             notes="E2E test",
-            html_url="https://github.com/Gintokiollos/AIWORK/releases/tag/v1.0.4",
+            html_url="https://github.com/triomate/AIWORK/releases/tag/v1.0.4",
             asset_name="AIWORK-Windows-v1.0.4.zip",
             asset_url=f"http://127.0.0.1:{srv.server_address[1]}/AIWORK-Windows-v1.0.4.zip",
             asset_size=len(zip_bytes),
