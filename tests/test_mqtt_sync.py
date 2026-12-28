@@ -243,9 +243,9 @@ def test_field_dispatch_view_multi_photo_gallery_dialog(tmp_path: Path):
 def test_qr_code_generation_and_no_mqtt_fields_in_mobile_html():
     from core.mqtt_sync import build_mobile_bind_url, make_bind_qr_png
 
-    cfg = AppConfig(company_name="澳門清潔", company_bind_code="CLEAN88", update_repo="Gintokiollos/AIWORK")
+    cfg = AppConfig(company_name="澳門清潔", company_bind_code="CLEAN88", update_repo="triomate/AIWORK")
     url = build_mobile_bind_url(cfg)
-    assert url == "https://gintokiollos.github.io/AIWORK/mobile.html#c=CLEAN88"
+    assert url == "https://triomate.github.io/AIWORK/mobile.html#c=CLEAN88"
     png_bytes = make_bind_qr_png(url)
     assert png_bytes[:8] == b"\x89PNG\r\n\x1a\n"
     assert len(png_bytes) > 200

@@ -200,43 +200,31 @@ def _extract_html_or_xml_text(raw: bytes) -> str:
     return "\n".join(ln for ln in lines if ln)
 
 
-def _parse_legacy_doc(p: Path) -> ParsedDocument:
-    """Parse legacy Word .doc via RTF/HTML/XML detection, Word/WPS/LibreOffice conversion, or pure-Python binary fallback."""
-    raw = p.read_bytes()
-    head = raw[:512].lstrip()
+# Characters that typically appear when a converter decodes bytes with the wrong code page.
+_MOJIBAKE_CHARS = set("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ")
 
-    # 1. RTF saved as .doc
-    if head.startswith(b"{\\rtf"):
-        text = _extract_rtf_text(raw).strip()
-        if text:
-            lines = [ln for ln in text.splitlines() if ln.strip()]
-            sections = [(f"段落 {i}", ln) for i, ln in enumerate(lines[:300], start=1)]
-            return ParsedDocument(p, p.name, ".doc", text, sections)
 
-    # 2. HTML / MHTML / Word 2003 XML saved as .doc
-    head_low = head.lower()
-    if any(tok in head_low for tok in (b"<html", b"<!doctype html", b"<?xml", b"<w:worddocument", b"mime-version:")):
-        text = _extract_html_or_xml_text(raw).strip()
-        if text:
-            lines = [ln for ln in text.splitlines() if ln.strip()]
-            sections = [(f"段落 {i}", ln) for i, ln in enumerate(lines[:300], start=1)]
-            return ParsedDocument(p, p.name, ".doc", text, sections)
+def _garbled_ratio(text: str) -> float:
+    """Return the share of clearly broken characters (control chars, U+FFFD, private-use, mojibake marks)."""
+    chars = [ch for ch in (text or "") if not ch.isspace()]
+    if not chars:
+        return 1.0
+    bad = 0
+    for ch in chars:
+        o = ord(ch)
+        if (
+            (o < 32 and ch not in "\t\r\n")
+            or o == 0x7F
+            or o == 0xFFFD
+            or 0xE000 <= o <= 0xF8FF
+            or ch in _MOJIBAKE_CHARS
+        ):
+            bad += 1
+    return bad / len(chars)
 
-    # 3. Full fidelity conversion via Word / WPS COM or LibreOffice -> .docx
-    with tempfile.TemporaryDirectory() as td:
-        converted = convert_legacy_doc_to_docx(p, Path(td))
-        if converted and converted.exists():
-            parsed = parse_document(converted)
-            return ParsedDocument(
-                path=p,
-                filename=p.name,
-                extension=".doc",
-                text=parsed.text,
-                sections=parsed.sections,
-                warning=parsed.warning,
-            )
 
-    # 4. Pure-Python safe fallback for OLE2 Word 97-2003 binary: extract UTF-16LE + 8-bit ASCII/CJK runs
+def _extract_ole_doc_lines(raw: bytes) -> List[str]:
+    """Pure-Python extraction of readable lines from an OLE2 Word 97-2003 binary stream."""
     noise_re = re.compile(
         r"^(?:Root Entry|WordDocument|1Table|0Table|SummaryInformation|DocumentSummaryInformation|"
         r"CompObj|Microsoft|Times New Roman|Calibri|Cambria|SimSun|PMingLiU|MingLiU|Arial|Normal|"
@@ -268,8 +256,55 @@ def _parse_legacy_doc(p: Path) -> ParsedDocument:
         if c not in seen:
             seen.add(c)
             lines.append(c)
+    return lines
 
-    text = "\n".join(lines).strip()
+
+def _parse_legacy_doc(p: Path) -> ParsedDocument:
+    """Parse legacy Word .doc via RTF/HTML/XML detection, Word/WPS/LibreOffice conversion, or pure-Python binary fallback."""
+    raw = p.read_bytes()
+    head = raw[:512].lstrip()
+
+    # 1. RTF saved as .doc
+    if head.startswith(b"{\\rtf"):
+        text = _extract_rtf_text(raw).strip()
+        if text:
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            sections = [(f"段落 {i}", ln) for i, ln in enumerate(lines[:300], start=1)]
+            return ParsedDocument(p, p.name, ".doc", text, sections)
+
+    # 2. HTML / MHTML / Word 2003 XML saved as .doc
+    head_low = head.lower()
+    if any(tok in head_low for tok in (b"<html", b"<!doctype html", b"<?xml", b"<w:worddocument", b"mime-version:")):
+        text = _extract_html_or_xml_text(raw).strip()
+        if text:
+            lines = [ln for ln in text.splitlines() if ln.strip()]
+            sections = [(f"段落 {i}", ln) for i, ln in enumerate(lines[:300], start=1)]
+            return ParsedDocument(p, p.name, ".doc", text, sections)
+
+    # 3. Full fidelity conversion via Word / WPS COM or LibreOffice -> .docx
+    fallback_lines = _extract_ole_doc_lines(raw)
+    fallback_text = "\n".join(fallback_lines).strip()
+    with tempfile.TemporaryDirectory() as td:
+        converted = convert_legacy_doc_to_docx(p, Path(td))
+        if converted and converted.exists():
+            parsed = parse_document(converted)
+            conv_text = (parsed.text or "").strip()
+            # A damaged or non-Word .doc can still be "converted" by Word/WPS/LibreOffice into
+            # mojibake. Keep the conversion only when it is not clearly dirtier than the
+            # deterministic pure-Python extraction of the same bytes.
+            if conv_text and _garbled_ratio(conv_text) <= _garbled_ratio(fallback_text) + 0.02:
+                return ParsedDocument(
+                    path=p,
+                    filename=p.name,
+                    extension=".doc",
+                    text=parsed.text,
+                    sections=parsed.sections,
+                    warning=parsed.warning,
+                )
+
+    # 4. Pure-Python safe fallback for OLE2 Word 97-2003 binary: extract UTF-16LE + 8-bit ASCII/CJK runs
+    lines = fallback_lines
+    text = fallback_text
     if text:
         sections = [(f"段落 {i}", ln) for i, ln in enumerate(lines[:300], start=1)]
         return ParsedDocument(

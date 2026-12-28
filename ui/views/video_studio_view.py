@@ -291,7 +291,7 @@ class VideoStudioView(BaseModuleView):
             if is_live:
                 self.output_browser.setPlainText(
                     f"已就緒的 AI 影片生成模型：{model_name}\n"
-                    "• 點擊「2. 調用 AI 模型生成影片」後，系統會提交分鏡至 API 影片生成模型、自動輪詢進度、下載生成的 MP4 並完成多鏡頭拼接。\n"
+                    "• 點擊「2. 一鍵生成 AI 影片」後，系統會提交分鏡至 AI 影片生成模型、自動輪詢進度、下載生成的 MP4 並完成多鏡頭拼接。\n"
                     "• 同時會自動保存完整分鏡表與 Prompt 製作檔；若需從本機長片直接裁剪精華，請切換至上方分頁 2。"
                 )
             else:
@@ -457,9 +457,9 @@ class VideoStudioView(BaseModuleView):
 
         model_name = self.service.video_adapter.config.video_model_name or "影片生成模型"
         mode_hint = (
-            f"已下載原片並完成 AI 觀影整理！分鏡表已自動將原片精彩片段標記為「原片剪輯」、其餘鏡頭標記為「AI 模型生成」——點擊「2. 調用 AI 模型生成影片」（{model_name}）將自動把原片精華剪進最終 AI 短片並無縫拼接！"
+            f"已下載原片並完成 AI 觀影整理！分鏡表已自動將原片精彩片段標記為「原片剪輯」、其餘鏡頭標記為「AI 模型生成」——點擊「2. 一鍵生成 AI 影片」（{model_name}）將自動把原片精華剪進最終 AI 短片並無縫拼接！"
             if pkg.primary_video_path
-            else f"已下載真實原始資料並完成分鏡腳本！請確認或微調分鏡後，點擊左側「2. 調用 AI 模型生成影片」（模型：{model_name}）調用 API 生成真實 AI 影片。"
+            else f"已下載真實原始資料並完成分鏡腳本！請確認或微調分鏡後，點擊左側「2. 一鍵生成 AI 影片」（模型：{model_name}）生成真實 AI 影片。"
         )
         self.output_browser.setHtml(
             f"<h4 style='margin:0 0 6px 0;color:#1d4ed8;'>AI 觀影整理與分鏡已完成（{len(pkg.scenes)} 幕）</h4>"
@@ -477,7 +477,7 @@ class VideoStudioView(BaseModuleView):
 
     def _on_cut_downloaded_source(self) -> None:
         if not self._current_media_pkg or not self._current_media_pkg.primary_video_path:
-            show_friendly_error(self, "尚無已下載原片", "目前素材未包含下載的原始影片，請點擊「2. 調用 AI 模型生成影片」。")
+            show_friendly_error(self, "尚無已下載原片", "目前素材未包含下載的原始影片，請點擊「2. 一鍵生成 AI 影片」。")
             return
         topic = self.topic_edit.text().strip() or "原片精華短片"
         aspect = str(self.short_aspect_combo.currentData() or "9:16")
