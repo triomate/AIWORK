@@ -23,6 +23,7 @@ SECRET_ENV_KEYS = (
     "VIDEO_API_KEY",
     "UPDATE_GITHUB_TOKEN",
     "MQTT_PASSWORD",
+    "CCTV_DEFAULT_PASSWORD",
 )
 
 ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
@@ -31,6 +32,8 @@ ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
     ("video", "腳本剪輯"),
     ("image", "工程巡查"),
     ("dispatch", "外勤派班打卡"),
+    ("inventory", "物資清點庫存"),
+    ("cctv", "監控電視牆"),
     ("hr", "人力資源"),
     ("doc", "文檔歸檔"),
     ("kb", "企業知識庫"),
@@ -40,19 +43,19 @@ ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
 INDUSTRY_PROFILES: dict[str, tuple[str, list[str]]] = {
     "full": (
         "全功能標準版（顯示全部模組）",
-        ["quote", "report", "video", "image", "dispatch", "hr", "doc", "kb", "log"],
+        ["quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
     ),
     "engineering": (
-        "工程／機電公司模版（招標＋報價＋巡查＋人事）",
-        ["quote", "report", "image", "hr", "doc", "kb", "log"],
+        "工程／機電公司模版（招標＋報價＋巡查＋監控＋人事）",
+        ["quote", "report", "image", "cctv", "hr", "doc", "kb", "log"],
     ),
     "cleaning": (
-        "清潔／外判服務公司模版（派班打卡＋報價＋人事）",
-        ["dispatch", "quote", "hr", "doc", "kb", "log"],
+        "清潔／外判服務公司模版（派班打卡＋物資清點＋報價＋人事）",
+        ["dispatch", "inventory", "quote", "hr", "doc", "kb", "log"],
     ),
     "property": (
-        "物業設施管理模版（派班打卡＋巡查＋報價＋人事）",
-        ["dispatch", "image", "quote", "hr", "doc", "kb", "log"],
+        "物業設施管理模版（派班打卡＋物資清點＋監控電視牆＋巡查＋報價＋人事）",
+        ["dispatch", "inventory", "cctv", "image", "quote", "hr", "doc", "kb", "log"],
     ),
     "general": (
         "一般商務行政模版（報價＋人事＋文檔＋知識庫）",
@@ -60,7 +63,7 @@ INDUSTRY_PROFILES: dict[str, tuple[str, list[str]]] = {
     ),
     "custom": (
         "自訂啟用模組（手動勾選）",
-        ["quote", "report", "video", "image", "dispatch", "hr", "doc", "kb", "log"],
+        ["quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
     ),
 }
 
@@ -68,7 +71,7 @@ INDUSTRY_PROFILES: dict[str, tuple[str, list[str]]] = {
 @dataclass
 class AppConfig:
     ai_mode: str = "auto"  # "auto" | "mock" | "live"
-    llm_base_url: str = "https://api.openai.com/v1"
+    llm_base_url: str = "https://router.gpufree.cn/v1"
     llm_api_key: str = ""
     llm_model_name: str = "qwen3.8-flash"
     llm_vision_model: str = "doubao-seed-2-1-pro-260915"
@@ -102,6 +105,8 @@ class AppConfig:
     mqtt_password: str = ""     # DPAPI encrypted in .env
     mobile_sync_enabled: bool = False
     last_active_at: str = ""    # ISO timestamp for sliding-session inactivity check
+    cctv_default_user: str = ""
+    cctv_default_password: str = ""  # DPAPI encrypted in .env
     extra: Dict[str, str] = field(default_factory=dict)
 
     @property
@@ -223,7 +228,7 @@ class AppConfig:
         ai_mode = "mock" if force_mock else get("AI_MODE", "auto")
         cfg = cls(
             ai_mode=ai_mode,
-            llm_base_url=get("LLM_BASE_URL", "https://api.openai.com/v1"),
+            llm_base_url=get("LLM_BASE_URL", "https://router.gpufree.cn/v1"),
             llm_api_key=get("LLM_API_KEY", ""),
             llm_model_name=get("LLM_MODEL_NAME", "qwen3.8-flash"),
             llm_vision_model=get("LLM_VISION_MODEL", "doubao-seed-2-1-pro-260915"),
@@ -254,6 +259,8 @@ class AppConfig:
             mqtt_password=get("MQTT_PASSWORD", ""),
             mobile_sync_enabled=get("MOBILE_SYNC_ENABLED", "false").lower() == "true",
             last_active_at=get("LAST_ACTIVE_AT", ""),
+            cctv_default_user=get("CCTV_DEFAULT_USER", ""),
+            cctv_default_password=get("CCTV_DEFAULT_PASSWORD", ""),
         )
         # Auto-migrate any plaintext API keys in the default runtime .env to DPAPI encrypted storage
         if (
@@ -318,6 +325,8 @@ class AppConfig:
             "MQTT_PASSWORD": str(self.mqtt_password or "").replace("\r", "").replace("\n", "").strip(),
             "MOBILE_SYNC_ENABLED": "true" if self.mobile_sync_enabled else "false",
             "LAST_ACTIVE_AT": str(self.last_active_at or "").replace("\r", "").replace("\n", "").strip(),
+            "CCTV_DEFAULT_USER": str(self.cctv_default_user or "").replace("\r", "").replace("\n", "").strip(),
+            "CCTV_DEFAULT_PASSWORD": str(self.cctv_default_password or "").replace("\r", "").replace("\n", "").strip(),
         }
         lines = ["# 本機環境設定檔（由桌面工作台自動儲存，金鑰已以系統級 DPAPI 加密保護）"]
         for k, v in env_updates.items():

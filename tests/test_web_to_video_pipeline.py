@@ -298,7 +298,7 @@ def test_ui_keyword_report_to_video_studio_handoff_and_live_model_ui(
         # Verify live video button text when config switches to auto with router key
         win.config.ai_mode = "auto"
         win.video_view.on_config_changed()
-        assert "一鍵生成 AI 影片" in win.video_view.btn_video.text()
+        assert "生成 AI 影片" in win.video_view.btn_video.text()
         win.config.ai_mode = "mock"
 
         rep = KeywordReportResult(
@@ -676,3 +676,4 @@ def test_direct_youtube_video_search_and_never_uses_gnews_wrapper(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+

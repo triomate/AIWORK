@@ -12,6 +12,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from core.paths import get_db_path
 from core.sanitize import safe_float
+from core.secret_store import decrypt_secret, encrypt_secret, is_encrypted_secret
 
 
 def tokenize_for_fts(text: str) -> str:
@@ -195,6 +196,50 @@ class WorkbenchDB:
                     supervisor_note TEXT DEFAULT '',
                     sync_state TEXT DEFAULT '本機儲存',
                     created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS cctv_cameras (
+                    cam_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    ip_address TEXT NOT NULL,
+                    port INTEGER DEFAULT 554,
+                    stream_url TEXT NOT NULL UNIQUE,
+                    username TEXT DEFAULT '',
+                    password TEXT DEFAULT '',
+                    location TEXT DEFAULT '',
+                    protocol TEXT DEFAULT 'RTSP',
+                    enabled INTEGER DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS inventory_items (
+                    item_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    category TEXT DEFAULT '清潔耗材',
+                    quantity REAL DEFAULT 0,
+                    unit TEXT DEFAULT '個',
+                    min_stock REAL DEFAULT 5,
+                    location TEXT DEFAULT '總倉',
+                    last_note TEXT DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS inventory_logs (
+                    log_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    item_id INTEGER,
+                    item_name TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    delta REAL NOT NULL,
+                    after_qty REAL NOT NULL,
+                    note TEXT DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS workspace_memory (
+                    mem_key TEXT PRIMARY KEY,
+                    category TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
                 );
                 """
             )
@@ -728,3 +773,223 @@ class WorkbenchDB:
     def delete_field_dispatch(self, task_id: int) -> None:
         with self.connect() as conn:
             conn.execute("DELETE FROM field_dispatches WHERE task_id = ?", (task_id,))
+
+    # ------------------------------------------------------------------
+    # Module 9: Local Network CCTV Cameras (Video Wall)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _strip_url_credentials(url: str) -> tuple[str, str, str]:
+        """Strip user:pass@ from rtsp/http URLs so credentials are never stored plaintext in stream_url."""
+        from urllib.parse import unquote, urlsplit, urlunsplit
+
+        s = str(url or "").strip()
+        if not s.startswith(("rtsp://", "http://", "https://")):
+            return s, "", ""
+        parts = urlsplit(s)
+        if not parts.username and not parts.password:
+            return s, "", ""
+        raw_host = parts.hostname or ""
+        host = f"[{raw_host}]" if ":" in raw_host else raw_host
+        netloc = f"{host}:{parts.port}" if parts.port else host
+        clean = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        return clean, unquote(parts.username or ""), unquote(parts.password or "")
+
+    def upsert_cctv_camera(self, cam: Dict[str, Any]) -> int:
+        now = datetime.now().isoformat(timespec="seconds")
+        raw_url = str(cam.get("stream_url", "")).strip()
+        if not raw_url:
+            raise ValueError("鏡頭串流網址不可為空")
+        clean_url, url_user, url_pass = self._strip_url_credentials(raw_url)
+        user = str(cam.get("username", "")).strip() or url_user
+        raw_pass = str(cam.get("password", "")).strip() or url_pass
+        stored_pass = (
+            raw_pass
+            if (not raw_pass or is_encrypted_secret(raw_pass))
+            else encrypt_secret(raw_pass)
+        )
+        with self.connect() as conn:
+            existing = conn.execute(
+                "SELECT cam_id FROM cctv_cameras WHERE stream_url = ?", (clean_url,)
+            ).fetchone()
+            if existing:
+                cam_id = int(existing["cam_id"])
+                conn.execute(
+                    """
+                    UPDATE cctv_cameras
+                    SET name = ?, ip_address = ?, port = ?, username = ?, password = ?,
+                        location = ?, protocol = ?, enabled = ?
+                    WHERE cam_id = ?
+                    """,
+                    (
+                        str(cam.get("name", "")).strip() or "監控鏡頭",
+                        str(cam.get("ip_address", "")).strip(),
+                        int(cam.get("port", 554) or 554),
+                        user,
+                        stored_pass,
+                        str(cam.get("location", "")).strip(),
+                        str(cam.get("protocol", "RTSP")).strip() or "RTSP",
+                        1 if cam.get("enabled", True) else 0,
+                        cam_id,
+                    ),
+                )
+                return cam_id
+            cur = conn.execute(
+                """
+                INSERT INTO cctv_cameras (
+                    name, ip_address, port, stream_url, username, password,
+                    location, protocol, enabled, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(cam.get("name", "")).strip() or "監控鏡頭",
+                    str(cam.get("ip_address", "")).strip(),
+                    int(cam.get("port", 554) or 554),
+                    clean_url,
+                    user,
+                    stored_pass,
+                    str(cam.get("location", "")).strip(),
+                    str(cam.get("protocol", "RTSP")).strip() or "RTSP",
+                    1 if cam.get("enabled", True) else 0,
+                    now,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_cctv_cameras(self, enabled_only: bool = False) -> List[Dict[str, Any]]:
+        sql = "SELECT * FROM cctv_cameras"
+        if enabled_only:
+            sql += " WHERE enabled = 1"
+        sql += " ORDER BY cam_id ASC"
+        with self.connect() as conn:
+            rows = [dict(r) for r in conn.execute(sql).fetchall()]
+        for r in rows:
+            raw_p = str(r.get("password") or "")
+            if raw_p and is_encrypted_secret(raw_p):
+                try:
+                    r["password"] = decrypt_secret(raw_p)
+                except Exception:
+                    r["password"] = ""
+        return rows
+
+    def delete_cctv_camera(self, cam_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM cctv_cameras WHERE cam_id = ?", (int(cam_id),))
+
+    def clear_demo_cctv_cameras(self) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM cctv_cameras WHERE stream_url LIKE 'demo://%'")
+
+    # ------------------------------------------------------------------
+    # Module 10: Cleaning Inventory & Stock Logs
+    # ------------------------------------------------------------------
+    def adjust_inventory_item(
+        self,
+        name: str,
+        delta: float = 0.0,
+        set_qty: Optional[float] = None,
+        unit: str = "",
+        category: str = "",
+        location: str = "",
+        min_stock: Optional[float] = None,
+        note: str = "",
+        action: str = "入庫",
+    ) -> Dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise ValueError("物資名稱不可為空")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM inventory_items WHERE name = ?", (clean_name,)
+            ).fetchone()
+            if row:
+                item_id = int(row["item_id"])
+                old_qty = float(row["quantity"] or 0.0)
+                new_qty = max(0.0, float(set_qty)) if set_qty is not None else max(0.0, old_qty + float(delta))
+                actual_delta = new_qty - old_qty
+                new_unit = str(unit or "").strip() or str(row["unit"] or "個")
+                new_cat = str(category or "").strip() or str(row["category"] or "清潔耗材")
+                new_loc = str(location or "").strip() or str(row["location"] or "總倉")
+                new_min = float(min_stock) if min_stock is not None else float(row["min_stock"] or 5.0)
+                conn.execute(
+                    """
+                    UPDATE inventory_items
+                    SET category = ?, quantity = ?, unit = ?, min_stock = ?, location = ?,
+                        last_note = ?, updated_at = ?
+                    WHERE item_id = ?
+                    """,
+                    (new_cat, new_qty, new_unit, new_min, new_loc, note.strip(), now, item_id),
+                )
+            else:
+                new_qty = max(0.0, float(set_qty)) if set_qty is not None else max(0.0, float(delta))
+                actual_delta = new_qty
+                new_unit = str(unit or "").strip() or "個"
+                new_cat = str(category or "").strip() or "清潔耗材"
+                new_loc = str(location or "").strip() or "總倉"
+                new_min = float(min_stock) if min_stock is not None else 5.0
+                cur = conn.execute(
+                    """
+                    INSERT INTO inventory_items (
+                        name, category, quantity, unit, min_stock, location, last_note, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (clean_name, new_cat, new_qty, new_unit, new_min, new_loc, note.strip(), now),
+                )
+                item_id = int(cur.lastrowid)
+
+            conn.execute(
+                """
+                INSERT INTO inventory_logs (item_id, item_name, action, delta, after_qty, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (item_id, clean_name, action, actual_delta, new_qty, note.strip(), now),
+            )
+            saved = conn.execute(
+                "SELECT * FROM inventory_items WHERE item_id = ?", (item_id,)
+            ).fetchone()
+            return dict(saved)
+
+    def list_inventory_items(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM inventory_items ORDER BY updated_at DESC, item_id DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_inventory_logs(self, limit: int = 100) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM inventory_logs ORDER BY log_id DESC LIMIT ?", (int(limit),)
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_inventory_item(self, item_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM inventory_items WHERE item_id = ?", (int(item_id),))
+
+    # ------------------------------------------------------------------
+    # Cross-Module Workspace Memory (Self-Learning)
+    # ------------------------------------------------------------------
+    def upsert_workspace_memory(self, mem_key: str, category: str, summary: str) -> None:
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO workspace_memory (mem_key, category, summary, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(mem_key) DO UPDATE SET
+                    category = excluded.category,
+                    summary = excluded.summary,
+                    updated_at = excluded.updated_at
+                """,
+                (mem_key.strip(), category.strip(), summary.strip(), now),
+            )
+
+    def list_workspace_memory(self) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM workspace_memory ORDER BY updated_at DESC"
+            ).fetchall()
+            return [dict(r) for r in rows]
