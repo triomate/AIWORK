@@ -278,7 +278,7 @@ class QuoteGeneratorService:
 
     def import_products_csv(self, csv_path: Path | str) -> int:
         p = Path(csv_path)
-        raw_text = read_text_with_fallback(p)
+        raw_text = read_text_with_fallback(p).replace("\x00", "")
         if not raw_text.strip():
             return 0
         products = []
@@ -317,6 +317,9 @@ class QuoteGeneratorService:
         p = Path(xlsx_path)
         wb = load_workbook(str(p), data_only=True)
         ws = wb.active
+        if ws is None:
+            wb.close()
+            return 0
         rows = list(ws.iter_rows(values_only=True))
         wb.close()
         if len(rows) < 2:
@@ -355,6 +358,14 @@ class QuoteGeneratorService:
         if name_i < 0 or price_i < 0:
             return 0
 
+        def _parse_rate(raw_cell: str, default_val: float) -> float:
+            s = (raw_cell or "").strip()
+            if not s:
+                return default_val
+            if s.endswith("%"):
+                return safe_float(s[:-1].strip(), default=default_val * 100.0, min_val=0.0, max_val=100.0) / 100.0
+            return safe_float(s, default=default_val, min_val=0.0, max_val=1.0)
+
         default_cur = _detect_currency_tag(headers[price_i]) or self.config.default_currency or "HKD"
         products: List[Dict[str, Any]] = []
         seq = 1
@@ -385,8 +396,8 @@ class QuoteGeneratorService:
                     "category": cells[cat_i] if (0 <= cat_i < len(cells)) else "Excel匯入品項",
                     "unit": (cells[unit_i] if (0 <= unit_i < len(cells) and cells[unit_i]) else "台"),
                     "unit_price": price_val,
-                    "max_discount": float(cells[disc_i]) if (0 <= disc_i < len(cells) and re.fullmatch(r"0?\.\d+", cells[disc_i])) else 0.15,
-                    "tax_rate": float(cells[tax_i]) if (0 <= tax_i < len(cells) and re.fullmatch(r"0?\.\d+", cells[tax_i])) else self.config.default_tax_rate,
+                    "max_discount": _parse_rate(cells[disc_i], 0.15) if (0 <= disc_i < len(cells)) else 0.15,
+                    "tax_rate": _parse_rate(cells[tax_i], self.config.default_tax_rate) if (0 <= tax_i < len(cells)) else self.config.default_tax_rate,
                     "status": "active",
                     "specs": cells[specs_i] if (0 <= specs_i < len(cells)) else "",
                     "aliases": f"{name_val}|{sku_val}",
@@ -414,10 +425,24 @@ class QuoteGeneratorService:
         price_col_index: Optional[int] = None,
         prefer_currency: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Inspect Word (.docx) quotation tables, detect 2-row merged headers, market vs cost prices, and conflicts."""
+        """Inspect Word (.docx / .doc) quotation tables, detect 2-row merged headers, market vs cost prices, and conflicts."""
+        import tempfile
         from docx import Document
+        from core.file_parsers import convert_legacy_doc_to_docx
 
         p = Path(docx_path)
+        if p.suffix.lower() == ".doc":
+            with tempfile.TemporaryDirectory() as td:
+                converted = convert_legacy_doc_to_docx(p, Path(td))
+                if not converted:
+                    raise ValueError(
+                        "讀取舊版 .doc 價目表需要本機安裝 Microsoft Word、WPS 或 LibreOffice 進行無損轉檔，或請先將檔案另存為 .docx。"
+                    )
+                return self.preview_products_docx(
+                    converted,
+                    price_col_index=price_col_index,
+                    prefer_currency=prefer_currency,
+                )
         doc = Document(str(p))
         target_cur = (prefer_currency or self.config.default_currency or "HKD").upper()
         existing_map = {pr["sku"]: pr for pr in self.db.list_products(include_inactive=True)}
@@ -519,10 +544,10 @@ class QuoteGeneratorService:
                 if raw_price.upper() in _CURRENCY_CODES or any(k in raw_price for k in ("單價", "市場價")):
                     continue
 
-                m_num = re.search(r"[\d,]+(?:\.\d+)?", raw_price)
+                m_num = re.search(r"\d[\d,]*(?:\.\d+)?", raw_price)
                 if not m_num:
                     continue
-                price_val = float(m_num.group(0).replace(",", ""))
+                price_val = safe_float(m_num.group(0).replace(",", ""), default=0.0)
                 if price_val <= 0:
                     continue
 
@@ -532,9 +557,9 @@ class QuoteGeneratorService:
 
                 cost_val = 0.0
                 if cost_col is not None and cost_col["index"] < len(cells):
-                    m_cost = re.search(r"[\d,]+(?:\.\d+)?", cells[cost_col["index"]])
+                    m_cost = re.search(r"\d[\d,]*(?:\.\d+)?", cells[cost_col["index"]])
                     if m_cost:
-                        cost_val = float(m_cost.group(0).replace(",", ""))
+                        cost_val = safe_float(m_cost.group(0).replace(",", ""), default=0.0, min_val=0.0)
 
                 # Capture full model code including spaces & slashes before '(' or EOL
                 m_model = re.search(
@@ -746,8 +771,12 @@ class QuoteGeneratorService:
                 continue
             query = str(raw.get("sku_or_name") or raw.get("sku") or raw.get("product_name") or "").strip()
             try:
-                qty = int(raw.get("qty", 1))
-            except (TypeError, ValueError):
+                raw_qty = raw.get("qty", 1)
+                if isinstance(raw_qty, float) and not math.isfinite(raw_qty):
+                    qty = 0
+                else:
+                    qty = int(raw_qty)
+            except (TypeError, ValueError, OverflowError):
                 qty = 0
             disc = safe_float(raw.get("discount_rate", 0.0), default=0.0, min_val=0.0, max_val=1.0)
             notes = str(raw.get("notes", "")).strip()
@@ -838,16 +867,19 @@ class QuoteGeneratorService:
                 warnings.append(w)
                 effective_qty = 0
 
-            if disc > float(prod["max_discount"]) + 1e-9:
+            max_disc = safe_float(prod.get("max_discount"), default=0.15, min_val=0.0, max_val=1.0)
+            if disc > max_disc + 1e-9:
                 w = (
                     f"品項 {prod['sku']} 折扣 {disc*100:.1f}% 超過上限 "
-                    f"{float(prod['max_discount'])*100:.1f}%，需主管審核"
+                    f"{max_disc*100:.1f}%，需主管審核"
                 )
                 item_warns.append(w)
                 warnings.append(w)
 
             unit_price = raw_unit_price
             cost_price = safe_float(prod.get("cost_price"), default=0.0, min_val=0.0)
+            if cost_price > 0 and prod_cur and prod_cur != cfg_cur and auto_convert_currency:
+                cost_price, _ = convert_currency_amount(cost_price, prod_cur, cfg_cur)
             net_unit_price = float(_money(Decimal(str(unit_price)) * (Decimal("1") - Decimal(str(disc)))))
             if cost_price > 0 and net_unit_price + 1e-6 < cost_price:
                 w = (
@@ -857,7 +889,7 @@ class QuoteGeneratorService:
                 item_warns.append(w)
                 warnings.append(w)
 
-            tax_rate = float(prod["tax_rate"])
+            tax_rate = safe_float(prod.get("tax_rate"), default=self.config.default_tax_rate, min_val=0.0, max_val=1.0)
             gross = _money(Decimal(str(unit_price)) * Decimal(str(effective_qty)))
             discount_amt = _money(Decimal(str(gross)) * Decimal(str(disc)))
             net_amt = _money(Decimal(str(gross)) - Decimal(str(discount_amt)))
@@ -1016,7 +1048,7 @@ class QuoteGeneratorService:
         tpl_p = Path(template_path) if template_path else (
             Path(self.config.quote_template_path) if self.config.quote_template_path else None
         )
-        if tpl_p and tpl_p.exists() and tpl_p.suffix.lower() == ".docx":
+        if tpl_p and tpl_p.exists() and tpl_p.suffix.lower() in (".docx", ".doc"):
             return self.export_quote_from_template(draft, tpl_p, output_dir=output_dir)
 
         from docx import Document
@@ -1123,11 +1155,22 @@ class QuoteGeneratorService:
         template_path: Path | str,
         output_dir: Optional[Path] = None,
     ) -> Path:
-        """Fill any user-provided reference quotation template (.docx or .xlsx) while preserving its layout & style."""
+        """Fill any user-provided reference quotation template (.docx, .doc, or .xlsx) while preserving its layout & style."""
+        import tempfile
+        from core.file_parsers import convert_legacy_doc_to_docx
+
         tpl = Path(template_path)
         if not tpl.exists():
             raise FileNotFoundError(f"找不到參考報價單範本：{tpl}")
         ext = tpl.suffix.lower()
+        if ext == ".doc":
+            with tempfile.TemporaryDirectory() as td:
+                converted = convert_legacy_doc_to_docx(tpl, Path(td))
+                if not converted:
+                    raise ValueError(
+                        "套用舊版 .doc 報價單範本需要本機安裝 Microsoft Word、WPS 或 LibreOffice 自動轉檔，或請先將範本另存為 .docx。"
+                    )
+                return self.export_quote_from_template(draft, converted, output_dir=output_dir)
         out_dir = Path(output_dir) if output_dir else get_exports_dir("quotes")
         out_dir.mkdir(parents=True, exist_ok=True)
         safe_qno = sanitize_path_component(draft.quote_no, fallback="quote", max_len=60)
@@ -1501,7 +1544,7 @@ class QuoteGeneratorService:
         out_dir = Path(output_dir) if output_dir else get_exports_dir("proposals")
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        safe_cust = re.sub(r'[<>:"/\\|?*\s]+', "_", draft.customer_name or "客戶")[:24] or "客戶"
+        safe_cust = sanitize_path_component(draft.customer_name or "客戶", fallback="客戶", max_len=24)
         docx_path = out_dir / f"方案建議書_{safe_cust}_{stamp}.docx"
         html_path = out_dir / f"方案建議書_{safe_cust}_{stamp}.html"
         idx_p = 1

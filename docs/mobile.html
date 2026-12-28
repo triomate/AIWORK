@@ -1,0 +1,877 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#0F2A4A">
+<title>AIWORK 員工手機端</title>
+<style>
+  :root { --brand:#0F2A4A; --accent:#2563EB; --teal:#0F766E; --bg:#F1F5F9; --card:#FFFFFF; --text:#0F172A; --muted:#64748B; --border:#E2E8F0; }
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
+  body { margin:0; font-family:-apple-system,"Microsoft JhengHei","PingFang TC",sans-serif; background:var(--bg); color:var(--text); padding-bottom:74px; }
+  .hidden { display:none !important; }
+
+  .bind-screen { min-height:100vh; display:flex; align-items:center; justify-content:center; padding:20px; background:linear-gradient(160deg,#0F2A4A 0%,#1E3A8A 60%,#0F766E 100%); }
+  .bind-card { width:100%; max-width:400px; background:#fff; border-radius:20px; padding:26px 22px; box-shadow:0 20px 50px rgba(15,23,42,.35); text-align:center; }
+  .bind-logo { width:62px; height:62px; border-radius:16px; background:#EFF6FF; color:#1D4ED8; font-size:30px; display:inline-flex; align-items:center; justify-content:center; margin-bottom:10px; }
+  .bind-card h2 { margin:0 0 6px; font-size:20px; color:#0F2A4A; }
+  .bind-card p { margin:0 0 18px; font-size:13px; color:#64748B; line-height:1.6; }
+  .code-input { width:100%; font-size:22px; font-weight:800; letter-spacing:3px; text-align:center; text-transform:uppercase; padding:13px; border:2px solid #CBD5E1; border-radius:12px; margin-bottom:10px; }
+  .code-input:focus { outline:none; border-color:#2563EB; background:#F8FAFC; }
+  .name-input { width:100%; font-size:15px; padding:11px 13px; border:1px solid #CBD5E1; border-radius:12px; margin-bottom:14px; text-align:center; }
+  .name-input:focus { outline:none; border-color:#0F766E; background:#F8FAFC; }
+  .bind-btn { width:100%; border:none; border-radius:12px; padding:14px; font-size:16px; font-weight:700; color:#fff; background:#2563EB; cursor:pointer; }
+  .scan-btn { width:100%; border:none; border-radius:12px; padding:14px; font-size:16px; font-weight:700; color:#fff; background:#0F766E; cursor:pointer; margin-bottom:12px; display:flex; align-items:center; justify-content:center; gap:8px; }
+  .bind-or { font-size:12px; color:#94A3B8; margin:2px 0 12px; }
+  .bind-err { color:#DC2626; font-size:13px; margin-top:10px; min-height:18px; }
+  .bind-tip { margin-top:14px; font-size:12px; color:#64748B; background:#F8FAFC; border-radius:10px; padding:10px 12px; line-height:1.55; }
+
+  .qr-modal { position:fixed; inset:0; background:rgba(15,23,42,.92); z-index:120; display:flex; flex-direction:column; align-items:center; justify-content:center; padding:18px; color:#fff; }
+  .qr-box { position:relative; width:100%; max-width:340px; aspect-ratio:1/1; border-radius:18px; overflow:hidden; background:#000; border:3px solid #14B8A6; }
+  .qr-box video { width:100%; height:100%; object-fit:cover; }
+  .qr-frame { position:absolute; inset:18%; border:2px dashed rgba(255,255,255,.85); border-radius:12px; pointer-events:none; }
+  .qr-actions { width:100%; max-width:340px; display:flex; gap:10px; margin-top:14px; }
+
+  header { background:var(--brand); color:#fff; padding:14px 16px 12px; position:sticky; top:0; z-index:10; box-shadow:0 2px 8px rgba(15,23,42,.15); display:flex; justify-content:space-between; align-items:center; gap:8px; }
+  header h1 { margin:0; font-size:16px; font-weight:700; }
+  header .sub { font-size:11.5px; opacity:.88; margin-top:2px; }
+  .hdr-right { display:flex; align-items:center; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+  .pill-btn { background:rgba(255,255,255,.16); color:#fff; border:1px solid rgba(255,255,255,.28); border-radius:999px; padding:5px 10px; font-size:11.5px; cursor:pointer; white-space:nowrap; }
+  .conn-dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#FBBF24; margin-right:4px; }
+  .conn-dot.ok { background:#34D399; }
+
+  main { padding:12px; max-width:640px; margin:0 auto; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:12px; box-shadow:0 1px 3px rgba(15,23,42,.04); }
+  .id-card { background:#F0FDFA; border:1px solid #99F6E4; }
+  .chip-row { display:flex; flex-wrap:wrap; gap:8px; margin-top:8px; }
+  .chip { border:1px solid #0F766E; background:#fff; color:#0F766E; border-radius:999px; padding:7px 14px; font-size:13.5px; font-weight:700; cursor:pointer; }
+  .chip.active { background:#0F766E; color:#fff; }
+
+  .row-top { display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:6px; }
+  .title { font-size:15.5px; font-weight:700; }
+  .badge { font-size:11.5px; font-weight:700; padding:3px 9px; border-radius:999px; background:#E2E8F0; color:#334155; white-space:nowrap; }
+  .badge.ok { background:#DCFCE7; color:#166534; }
+  .badge.wait { background:#FEF3C7; color:#92400E; }
+  .badge.run { background:#DBEAFE; color:#1D4ED8; }
+  .badge.bad { background:#FEE2E2; color:#991B1B; }
+  .meta { font-size:13px; color:var(--muted); margin:3px 0; }
+  .btn-row { display:flex; gap:8px; margin-top:10px; }
+  button { font-family:inherit; border:none; border-radius:10px; padding:10px 12px; font-size:13.5px; font-weight:700; cursor:pointer; }
+  .btn-primary { background:var(--accent); color:#fff; flex:1; }
+  .btn-teal { background:var(--teal); color:#fff; flex:1; }
+  input, select, textarea { width:100%; padding:10px 12px; border:1px solid var(--border); border-radius:10px; font-size:14.5px; font-family:inherit; background:#fff; margin-bottom:10px; }
+  label { display:block; font-size:13px; font-weight:600; color:#334155; margin-bottom:4px; }
+  nav { position:fixed; bottom:0; left:0; right:0; background:#fff; border-top:1px solid var(--border); display:flex; height:64px; z-index:20; }
+  nav button { flex:1; background:transparent; color:var(--muted); border-radius:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:2px; font-size:11.5px; padding:6px 2px; }
+  nav button.active { color:var(--accent); font-weight:800; }
+  nav button span.ic { font-size:19px; line-height:1; }
+  .toast { position:fixed; top:74px; left:50%; transform:translateX(-50%); background:#0F172A; color:#fff; padding:10px 18px; border-radius:999px; font-size:13px; z-index:99; display:none; box-shadow:0 6px 20px rgba(0,0,0,.25); max-width:90%; text-align:center; }
+  .empty { text-align:center; color:var(--muted); padding:28px 10px; font-size:14px; }
+</style>
+</head>
+<body>
+
+<div id="toast" class="toast"></div>
+
+<div id="bindScreen" class="bind-screen">
+  <div class="bind-card">
+    <div class="bind-logo">📱</div>
+    <h2>員工手機端綁定公司</h2>
+    <p>點下方按鈕直接掃描主管電腦的「公司綁定二維碼」，<br>或手動輸入公司綁定碼即可開始上班打卡。</p>
+    <button type="button" class="scan-btn" onclick="openQrScanner()">📷 打開相機掃描公司二維碼</button>
+    <div class="bind-or">── 或手動輸入公司綁定碼 ──</div>
+    <input id="bindCodeInput" class="code-input" placeholder="公司綁定碼（如 AIWORK88）" maxlength="20">
+    <input id="bindWorkerInput" class="name-input" placeholder="請輸入您的姓名（必填）" maxlength="30" required>
+    <button class="bind-btn" onclick="doBind()">綁定公司並開始上班</button>
+    <div id="bindErr" class="bind-err"></div>
+    <div class="bind-tip">💡 免帳號、免密碼、免設定伺服器。<br>只要有 4G / 5G 網路即可即時拍照上傳多張完工照。</div>
+  </div>
+</div>
+
+<div id="qrModal" class="qr-modal hidden">
+  <div style="font-size:16px;font-weight:700;margin-bottom:10px;">📷 請將鏡頭對準主管電腦的二維碼</div>
+  <div class="qr-box">
+    <video id="qrVideo" autoplay playsinline muted></video>
+    <div class="qr-frame"></div>
+  </div>
+  <div id="qrHint" style="font-size:12.5px;color:#CBD5E1;margin-top:10px;text-align:center;">正在自動辨識二維碼…</div>
+  <div class="qr-actions">
+    <button type="button" class="btn-teal" onclick="pickQrFromAlbum()">🖼️ 從相簿選二維碼</button>
+    <button type="button" style="background:#334155;color:#fff;flex:0 0 92px;" onclick="closeQrScanner()">取消</button>
+  </div>
+</div>
+<input type="file" id="qrImageInput" accept="image/*" class="hidden" onchange="decodeQrFromFile(event)">
+
+<div id="appShell" class="hidden">
+  <header id="appHeader">
+    <div>
+      <h1 id="compTitle">載入公司資料中…</h1>
+      <div class="sub"><span id="connDot" class="conn-dot"></span><span id="compSub">連線雲端同步中…</span></div>
+    </div>
+    <div class="hdr-right">
+      <button class="pill-btn" id="workerPill" onclick="toggleIdentityCard()">✏️ 改名</button>
+      <button class="pill-btn" onclick="unbindCompany()">切換公司</button>
+    </div>
+  </header>
+
+  <main>
+    <div id="identityCard" class="card id-card hidden">
+      <div class="title" style="color:#0F766E;">✏️ 修改或點選您的正確姓名</div>
+      <div style="font-size:12.5px;color:#475569;margin-top:4px;">輸錯字可隨時在這裡更正，或直接點選下方公司名單：</div>
+      <div id="workerChips" class="chip-row"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;">
+        <input id="customWorkerInput" placeholder="輸入您的正確姓名…" style="margin-bottom:0;flex:1;font-size:16px;">
+        <button class="btn-teal" style="flex:0 0 auto;padding:10px 16px;" onclick="confirmCustomWorker()">儲存改名</button>
+      </div>
+    </div>
+
+    <section id="tab_dispatch" class="hidden">
+      <div class="card" style="padding:10px 12px;">
+        <input id="staffFilter" placeholder="🔍 篩選地點或員工姓名…" oninput="renderTasks()" style="margin-bottom:0;">
+      </div>
+      <div id="taskList"></div>
+    </section>
+
+    <section id="tab_inspect" class="hidden">
+      <div class="card">
+        <div class="title" style="margin-bottom:10px;">🏗️ 現場巡查拍照回報</div>
+        <label>工地／大樓名稱</label>
+        <input id="insSite" placeholder="例如：路氹城酒店二期 B 區">
+        <label>回報人員</label>
+        <input id="insReporter" placeholder="您的姓名">
+        <label>現場狀況說明</label>
+        <textarea id="insDesc" rows="2" placeholder="例如：主配電箱完工驗收，共拍 3 張照片"></textarea>
+        <button class="btn-teal" style="width:100%;" onclick="triggerInspectPhoto()">📷 選擇或拍攝多張照片立即上傳</button>
+      </div>
+    </section>
+
+    <section id="tab_certs" class="hidden">
+      <div class="card">
+        <div class="title" style="margin-bottom:8px;">🪪 60 天內即將到期證照</div>
+        <div id="certList"></div>
+      </div>
+    </section>
+
+    <section id="tab_leave" class="hidden">
+      <div class="card">
+        <div class="title" style="margin-bottom:10px;">🗓️ 員工手機請假申請</div>
+        <label>選擇員工</label>
+        <select id="lvEmpSelect"><option value="">-- 請選擇姓名 --</option></select>
+        <input id="lvEmpCustom" placeholder="若清單沒有，請直接輸入姓名">
+        <label>假別</label>
+        <select id="lvType"><option>年假</option><option>病假</option><option>事假</option><option>補休</option></select>
+        <label>開始日期</label>
+        <input type="date" id="lvStart">
+        <label>結束日期</label>
+        <input type="date" id="lvEnd">
+        <label>請假天數</label>
+        <input type="number" id="lvDays" value="1" step="0.5" min="0.5">
+        <label>請假事由</label>
+        <textarea id="lvReason" rows="2" placeholder="請簡述請假事由"></textarea>
+        <button class="btn-primary" style="width:100%;" onclick="submitLeave()">提交請假給主管審批</button>
+      </div>
+      <div class="card">
+        <div class="title" style="margin-bottom:8px;">最近請假審批進度</div>
+        <div id="leaveList"></div>
+      </div>
+    </section>
+  </main>
+
+  <nav id="bottomNav"></nav>
+</div>
+
+<input type="file" id="cameraInput" accept="image/*" multiple class="hidden" onchange="onPhotoSelected(event)">
+
+<script src="mqtt.min.js"></script>
+<script src="jsQR.min.js"></script>
+<script>
+const DEFAULT_CLOUD_HOST = 's6c2e6c2.aka.ap-southeast-1.emqxsl.com';
+const DEFAULT_CLOUD_WS_PORT = 8084;
+const DEFAULT_CLOUD_USER = 'triomate';
+const DEFAULT_CLOUD_PASS = 'momo123456';
+const IDLE_REAUTH_MS = 14 * 24 * 60 * 60 * 1000; // 14 days sliding inactivity window
+
+let _lastTouchTs = 0;
+function touchMobileActivity(force) {
+  const now = Date.now();
+  if (!force && (now - _lastTouchTs) < 60000) return;
+  _lastTouchTs = now;
+  try { localStorage.setItem('aiwork_last_active_at', String(now)); } catch (e) {}
+}
+
+function isMobileIdleExpired() {
+  try {
+    const raw = Number(localStorage.getItem('aiwork_last_active_at') || '0');
+    if (!Number.isFinite(raw) || raw <= 0) return false;
+    return (Date.now() - raw) > IDLE_REAUTH_MS;
+  } catch (e) {
+    return false;
+  }
+}
+
+['click', 'touchstart', 'keydown'].forEach(ev => {
+  document.addEventListener(ev, () => touchMobileActivity(false), { passive: true });
+});
+
+const TAB_META = {
+  dispatch: { icon: '📷', label: '派班打卡' },
+  inspect:  { icon: '🏗️', label: '現場巡查' },
+  certs:    { icon: '🪪', label: '證照提醒' },
+  leave:    { icon: '🗓️', label: '請假申請' },
+};
+
+let mqttClient = null;
+let mqttPrefix = '';
+let activeProfile = null;
+let allTasks = [];
+let allEmployees = [];
+let currentWorker = '';
+let pendingUpload = null;
+let activeCloudCfg = null;
+
+function escHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function normalizeBindCode(code) {
+  const clean = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  return clean || 'AIWORK88';
+}
+
+function fnv1a32Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  let h = 0x811c9dc5;
+  for (let i = 0; i < bytes.length; i++) {
+    h ^= bytes[i];
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function computeTopicPrefix(code) {
+  const norm = normalizeBindCode(code);
+  return `aiwork/v2/${norm}-${fnv1a32Hex('aiwork-v2:' + norm)}`;
+}
+
+function decodeQrToken(tok) {
+  try {
+    let b64 = String(tok || '').replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch (e) {
+    return null;
+  }
+}
+
+function showToast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.style.display = 'block';
+  setTimeout(() => { t.style.display = 'none'; }, 2800);
+}
+
+function badgeClass(st) {
+  if (st === '已驗收通過' || st === '已批准') return 'ok';
+  if (st === '待驗收' || st === '待審批' || st === '即將到期') return 'wait';
+  if (st === '進行中') return 'run';
+  if (st === '退回重做' || st === '已駁回' || st === '已過期') return 'bad';
+  return '';
+}
+
+function setWorkerIdentity(name) {
+  currentWorker = String(name || '').trim();
+  try {
+    if (currentWorker) localStorage.setItem('aiwork_worker_name', currentWorker);
+    else localStorage.removeItem('aiwork_worker_name');
+  } catch (e) {}
+  document.getElementById('workerPill').textContent = currentWorker ? ('✏️ 改名：' + currentWorker) : '✏️ 設定姓名';
+  if (currentWorker) {
+    document.getElementById('identityCard').classList.add('hidden');
+    document.getElementById('customWorkerInput').value = currentWorker;
+    document.getElementById('bindWorkerInput').value = currentWorker;
+    document.getElementById('insReporter').value = currentWorker;
+    const sel = document.getElementById('lvEmpSelect');
+    let matched = false;
+    for (let i = 0; i < sel.options.length; i++) {
+      if (sel.options[i].value.endsWith('|' + currentWorker)) {
+        sel.selectedIndex = i;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) document.getElementById('lvEmpCustom').value = currentWorker;
+  }
+  renderWorkerChips();
+  renderTasks();
+}
+
+function toggleIdentityCard() {
+  const card = document.getElementById('identityCard');
+  card.classList.toggle('hidden');
+  if (!card.classList.contains('hidden')) {
+    const inp = document.getElementById('customWorkerInput');
+    inp.value = currentWorker || '';
+    inp.focus();
+  }
+}
+
+function confirmCustomWorker() {
+  const v = (document.getElementById('customWorkerInput').value || '').trim();
+  if (!v) { showToast('請輸入您的正確姓名'); return; }
+  setWorkerIdentity(v);
+  showToast('✅ 姓名已更正為：' + v);
+}
+
+function renderWorkerChips() {
+  const host = document.getElementById('workerChips');
+  if (!allEmployees.length) {
+    host.innerHTML = '<div style="font-size:12.5px;color:#64748B;">尚未同步員工名單，請直接輸入姓名：</div>';
+    return;
+  }
+  host.innerHTML = allEmployees.map(e => {
+    const nm = String(e.name || '').trim();
+    const active = nm && nm === currentWorker ? ' active' : '';
+    return `<button type="button" class="chip${active}" onclick="selectWorkerChip(this.dataset.name)" data-name="${escHtml(nm)}">${escHtml(nm)}</button>`;
+  }).join('');
+}
+
+function selectWorkerChip(name) {
+  setWorkerIdentity(name);
+  showToast('✅ 目前身分：' + name);
+}
+
+function populateEmployees(emps) {
+  allEmployees = Array.isArray(emps) ? emps : [];
+  const sel = document.getElementById('lvEmpSelect');
+  sel.innerHTML =
+    '<option value="">-- 請選擇姓名 --</option>' +
+    allEmployees.map(e => {
+      const dept = (e.department && String(e.department).trim()) ? String(e.department).trim() : '未分部門';
+      return `<option value="${escHtml(e.emp_id)}|${escHtml(e.name)}">${escHtml(e.name)}（${escHtml(dept)}）</option>`;
+    }).join('');
+  renderWorkerChips();
+  if (currentWorker) {
+    setWorkerIdentity(currentWorker);
+  } else {
+    document.getElementById('identityCard').classList.remove('hidden');
+  }
+}
+
+function renderCerts(rows) {
+  document.getElementById('certList').innerHTML = (rows && rows.length) ? rows.map(a => `
+    <div style="padding:10px 0;border-bottom:1px solid #F1F5F9;display:flex;justify-content:space-between;align-items:center;">
+      <div><strong>${escHtml(a.emp_name)}</strong> · ${escHtml(a.cert_type)}<br><small style="color:#64748B;">到期日：${escHtml(a.expiry_date)}</small></div>
+      <span class="badge ${badgeClass(a.level)}">${a.days_left < 0 ? '已過期' : '剩 ' + Number(a.days_left) + ' 天'}</span>
+    </div>`).join('') : '<div class="empty">目前 60 天內無即將到期的證照</div>';
+}
+
+function renderLeaves(rows) {
+  document.getElementById('leaveList').innerHTML = (rows && rows.length) ? rows.slice(0, 12).map(lv => `
+    <div style="padding:8px 0;border-bottom:1px solid #F1F5F9;display:flex;justify-content:space-between;align-items:center;">
+      <div><strong>${escHtml(lv.emp_name)}</strong> · ${escHtml(lv.leave_type)} (${Number(lv.days)}天)<br><small style="color:#64748B;">${escHtml(lv.start_date)} ~ ${escHtml(lv.end_date)}</small></div>
+      <span class="badge ${badgeClass(lv.status)}">${escHtml(lv.status)}</span>
+    </div>`).join('') : '<div class="empty">尚無請假紀錄</div>';
+}
+
+function applyCompanyProfile(prof) {
+  activeProfile = prof;
+  const theme = prof.theme || {};
+  document.documentElement.style.setProperty('--brand', theme.brand_color || '#0F2A4A');
+  document.documentElement.style.setProperty('--accent', theme.accent_color || '#2563EB');
+  document.getElementById('compTitle').textContent = prof.company_name || 'AIWORK 員工手機端';
+  document.getElementById('compSub').textContent = `${prof.industry_label || '企業'} · 線上打卡中`;
+
+  const allowedTabs = ['dispatch', 'inspect', 'certs', 'leave'];
+  const rawTabs = Array.isArray(theme.tabs) && theme.tabs.length ? theme.tabs : allowedTabs;
+  const tabs = rawTabs.filter(k => allowedTabs.includes(k));
+  const safeTabs = tabs.length ? tabs : ['dispatch', 'leave'];
+  const nav = document.getElementById('bottomNav');
+  nav.innerHTML = safeTabs.map(k => {
+    const m = TAB_META[k] || TAB_META.dispatch;
+    return `<button id="nav_${escHtml(k)}" data-tab="${escHtml(k)}" onclick="switchTab(this.dataset.tab)"><span class="ic">${escHtml(m.icon)}</span>${escHtml(m.label)}</button>`;
+  }).join('');
+  if (Array.isArray(prof.employees)) populateEmployees(prof.employees);
+  let startTab = safeTabs[0];
+  try {
+    const savedTab = localStorage.getItem('aiwork_last_tab');
+    if (savedTab && safeTabs.includes(savedTab)) startTab = savedTab;
+  } catch (e) {}
+  switchTab(startTab);
+}
+
+function connectCloud(code, cloudCfg) {
+  if (typeof mqtt === 'undefined') {
+    document.getElementById('bindErr').textContent = '同步元件載入失敗，請重新整理頁面。';
+    return;
+  }
+  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+
+  const normCode = normalizeBindCode(code);
+  const host = (cloudCfg && cloudCfg.b) ? String(cloudCfg.b).trim() : DEFAULT_CLOUD_HOST;
+  const port = (cloudCfg && cloudCfg.p) ? Number(cloudCfg.p) : DEFAULT_CLOUD_WS_PORT;
+  mqttPrefix = computeTopicPrefix(normCode);
+
+  const useCustom = Boolean(cloudCfg && cloudCfg.b && String(cloudCfg.b).trim() !== DEFAULT_CLOUD_HOST);
+  const opts = {
+    clientId: 'aiwork-mob-' + Math.random().toString(16).slice(2, 10),
+    clean: true,
+    reconnectPeriod: 4000,
+    connectTimeout: 10000,
+  };
+  const user = useCustom ? String(cloudCfg.u || '') : (cloudCfg && cloudCfg.u ? String(cloudCfg.u) : DEFAULT_CLOUD_USER);
+  const pass = useCustom ? String(cloudCfg.w || '') : (cloudCfg && cloudCfg.w ? String(cloudCfg.w) : DEFAULT_CLOUD_PASS);
+  if (user) {
+    opts.username = user;
+    opts.password = pass;
+  }
+
+  const wsUrl = `wss://${host}:${port}/mqtt`;
+  document.getElementById('bindScreen').classList.add('hidden');
+  document.getElementById('appShell').classList.remove('hidden');
+  document.getElementById('compTitle').textContent = `綁定碼：${normCode}`;
+  document.getElementById('compSub').textContent = '連線公司中…';
+  document.getElementById('connDot').classList.remove('ok');
+
+  mqttClient = mqtt.connect(wsUrl, opts);
+  mqttClient.on('connect', () => {
+    document.getElementById('connDot').classList.add('ok');
+    document.getElementById('compSub').textContent = '已連線公司';
+    mqttClient.subscribe([
+      mqttPrefix + '/profile',
+      mqttPrefix + '/dispatches',
+      mqttPrefix + '/certs',
+      mqttPrefix + '/leaves_status',
+    ], { qos: 1 });
+  });
+  mqttClient.on('error', () => {
+    document.getElementById('connDot').classList.remove('ok');
+    document.getElementById('compSub').textContent = '連線異常，自動重試中…';
+  });
+  mqttClient.on('offline', () => {
+    document.getElementById('connDot').classList.remove('ok');
+    document.getElementById('compSub').textContent = '網路中斷，重連中…';
+  });
+  mqttClient.on('message', (topic, buf) => {
+    let payload = null;
+    try { payload = JSON.parse(buf.toString('utf8')); } catch (e) { return; }
+    if (topic === mqttPrefix + '/profile') {
+      applyCompanyProfile(payload);
+    } else if (topic === mqttPrefix + '/dispatches') {
+      allTasks = payload.tasks || [];
+      renderTasks();
+    } else if (topic === mqttPrefix + '/certs') {
+      renderCerts(payload.alerts || []);
+    } else if (topic === mqttPrefix + '/leaves_status') {
+      renderLeaves(payload.leaves || []);
+    }
+  });
+}
+
+function doBind(codeOverride, cloudOverride, allowMissingName) {
+  const errEl = document.getElementById('bindErr');
+  errEl.style.color = '#DC2626';
+  errEl.textContent = '';
+  const rawCode = (codeOverride !== undefined ? codeOverride : document.getElementById('bindCodeInput').value).trim().toUpperCase();
+  if (!rawCode) { errEl.textContent = '請輸入公司綁定碼（或掃描主管電腦二維碼）'; return; }
+
+  const typedWorker = (document.getElementById('bindWorkerInput').value || '').trim();
+  const effectiveWorker = typedWorker || currentWorker;
+  if (!effectiveWorker && !allowMissingName) {
+    errEl.textContent = '請先輸入您的姓名（必填，進入後隨時可改名）';
+    document.getElementById('bindWorkerInput').focus();
+    return;
+  }
+  if (effectiveWorker) setWorkerIdentity(effectiveWorker);
+
+  const cfgToUse = cloudOverride !== undefined ? cloudOverride : activeCloudCfg;
+  try {
+    localStorage.setItem('aiwork_bind_code', rawCode);
+    if (cfgToUse && cfgToUse.b) {
+      localStorage.setItem('aiwork_cloud_cfg', JSON.stringify(cfgToUse));
+    } else if (cloudOverride === null) {
+      localStorage.removeItem('aiwork_cloud_cfg');
+    }
+  } catch (e) {}
+  touchMobileActivity(true);
+  connectCloud(rawCode, cfgToUse);
+}
+
+function unbindCompany() {
+  if (mqttClient) { try { mqttClient.end(true); } catch (e) {} mqttClient = null; }
+  activeProfile = null;
+  activeCloudCfg = null;
+  try {
+    localStorage.removeItem('aiwork_bind_code');
+    localStorage.removeItem('aiwork_cloud_cfg');
+  } catch (e) {}
+  document.getElementById('appShell').classList.add('hidden');
+  document.getElementById('bindScreen').classList.remove('hidden');
+  document.getElementById('bindCodeInput').value = '';
+}
+
+function switchTab(tab) {
+  const validTabs = ['dispatch', 'inspect', 'certs', 'leave'];
+  const target = validTabs.includes(tab) ? tab : 'dispatch';
+  try { localStorage.setItem('aiwork_last_tab', target); } catch (e) {}
+  touchMobileActivity(false);
+  validTabs.forEach(k => {
+    document.getElementById('tab_' + k).classList.toggle('hidden', k !== target);
+    const btn = document.getElementById('nav_' + k);
+    if (btn) btn.classList.toggle('active', k === target);
+  });
+}
+
+function triggerPhoto(taskId, kind) {
+  pendingUpload = { mode: 'checkin', taskId, kind };
+  const inp = document.getElementById('cameraInput');
+  inp.value = '';
+  inp.click();
+}
+
+function triggerInspectPhoto() {
+  const site = (document.getElementById('insSite').value || '').trim();
+  if (!site) { showToast('請先填寫工地／大樓名稱'); return; }
+  pendingUpload = { mode: 'inspect' };
+  const inp = document.getElementById('cameraInput');
+  inp.value = '';
+  inp.click();
+}
+
+function onPhotoSelected(ev) {
+  const files = Array.from(ev.target.files || []).slice(0, 12);
+  if (!files.length || !pendingUpload) return;
+  if (!mqttClient || !mqttClient.connected) { showToast('尚未連線雲端，請稍候再試'); return; }
+  const ctx = pendingUpload;
+  showToast(`正在壓縮並上傳 ${files.length} 張照片…`);
+
+  let doneCount = 0;
+  const dataUrls = [];
+
+  function finishBatch() {
+    if (!dataUrls.length) { showToast('照片讀取失敗，請改選 JPG / PNG 圖片'); return; }
+    if (!mqttClient || !mqttClient.connected) { showToast('網路已中斷，請稍候再試'); return; }
+    if (ctx.mode === 'inspect') {
+      mqttClient.publish(mqttPrefix + '/up/field_report', JSON.stringify({
+        site_name: document.getElementById('insSite').value,
+        reporter: (document.getElementById('insReporter').value || currentWorker || '現場人員').trim(),
+        description: document.getElementById('insDesc').value,
+        photos_base64: dataUrls,
+      }), { qos: 1 });
+      showToast(`✅ 已上傳 ${dataUrls.length} 張現場巡查照片給主管！`);
+      document.getElementById('insDesc').value = '';
+    } else {
+      mqttClient.publish(mqttPrefix + '/up/checkin', JSON.stringify({
+        task_id: ctx.taskId,
+        kind: ctx.kind,
+        worker_name: currentWorker || '',
+        photos_base64: dataUrls,
+        ext: '.jpg',
+        note: `手機拍照打卡（共 ${dataUrls.length} 張）`,
+      }), { qos: 1 });
+      const label = ctx.kind === 'checkin' ? '到場打卡照' : '完工驗收照';
+      showToast(`✅ 已上傳 ${dataUrls.length} 張${label}！`);
+    }
+  }
+
+  files.forEach((file) => {
+    const reader = new FileReader();
+    reader.onerror = () => {
+      doneCount++;
+      if (doneCount === files.length) finishBatch();
+    };
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => {
+        doneCount++;
+        if (doneCount === files.length) finishBatch();
+      };
+      img.onload = () => {
+        if (img.width > 0 && img.height > 0) {
+          const scale = Math.min(1, 800 / img.width);
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+          dataUrls.push(canvas.toDataURL('image/jpeg', 0.65));
+        }
+        doneCount++;
+        if (doneCount === files.length) finishBatch();
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+function renderTasks() {
+  const q = (document.getElementById('staffFilter').value || '').trim().toLowerCase();
+  const list = allTasks.filter(t => !q || (t.assignee_name || '').toLowerCase().includes(q) || (t.site_name || '').toLowerCase().includes(q));
+  const host = document.getElementById('taskList');
+  if (!list.length) { host.innerHTML = '<div class="empty">目前沒有派班任務</div>'; return; }
+  host.innerHTML = list.map(t => {
+    const inCnt = Number(t.checkin_photo_count || (t.has_checkin_photo ? 1 : 0));
+    const outCnt = Number(t.checkout_photo_count || (t.has_checkout_photo ? 1 : 0));
+    const photoMeta = (inCnt > 0 || outCnt > 0)
+      ? `<div class="meta">📷 已附照：${inCnt > 0 ? `到場 ${inCnt} 張✓ ` : ''}${outCnt > 0 ? `完工 ${outCnt} 張✓` : ''}</div>`
+      : '';
+    return `
+      <div class="card">
+        <div class="row-top"><div class="title">#${Number(t.task_id)} ${escHtml(t.site_name)}</div><span class="badge ${badgeClass(t.status)}">${escHtml(t.status)}</span></div>
+        <div class="meta">📅 ${escHtml(t.task_date)} ${escHtml(t.time_slot)} ｜ 👤 ${escHtml(t.assignee_name)}</div>
+        <div class="meta">🧹 ${escHtml(t.service_item)}</div>
+        <div class="meta">⏱️ 到場：${escHtml(t.checkin_time || '未打卡')} ｜ 完工：${escHtml(t.checkout_time || '未打卡')}</div>
+        ${photoMeta}
+        <div class="btn-row">
+          <button class="btn-primary" onclick="triggerPhoto(${Number(t.task_id)}, 'checkin')">📷 到場拍照</button>
+          <button class="btn-teal" onclick="triggerPhoto(${Number(t.task_id)}, 'checkout')">📷 完工上傳(可多張)</button>
+        </div>
+      </div>`;
+  }).join('');
+}
+
+function submitLeave() {
+  const selVal = document.getElementById('lvEmpSelect').value;
+  let emp_id = 'MOBILE', emp_name = (document.getElementById('lvEmpCustom').value || currentWorker || '').trim();
+  if (selVal && selVal.includes('|')) {
+    const idx = selVal.indexOf('|');
+    emp_id = selVal.slice(0, idx) || 'MOBILE';
+    emp_name = selVal.slice(idx + 1).trim();
+  }
+  if (!emp_name) { showToast('請先選擇或輸入員工姓名'); return; }
+  const days = parseFloat(document.getElementById('lvDays').value || '1');
+  if (!Number.isFinite(days) || days <= 0) { showToast('請輸入大於 0 的請假天數'); return; }
+  if (!mqttClient || !mqttClient.connected) { showToast('尚未連線雲端，請稍候'); return; }
+  try {
+    mqttClient.publish(mqttPrefix + '/up/leave', JSON.stringify({
+      emp_id, emp_name,
+      leave_type: document.getElementById('lvType').value,
+      start_date: document.getElementById('lvStart').value,
+      end_date: document.getElementById('lvEnd').value,
+      days,
+      reason: document.getElementById('lvReason').value,
+    }), { qos: 1 });
+    showToast('✅ 請假已送出，等待主管審批！');
+    document.getElementById('lvReason').value = '';
+  } catch (err) {
+    showToast('❌ 送出失敗：' + (err && err.message ? err.message : '網路發送異常'));
+  }
+}
+
+let qrStream = null;
+let qrTimer = null;
+const qrCanvas = document.createElement('canvas');
+
+function applyScannedQrText(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return false;
+  let hashStr = '';
+  let queryStr = '';
+  const hashIdx = txt.indexOf('#');
+  if (hashIdx >= 0) hashStr = txt.slice(hashIdx + 1);
+  const qIdx = txt.indexOf('?');
+  if (qIdx >= 0) queryStr = txt.slice(qIdx + 1, hashIdx >= 0 ? hashIdx : undefined);
+
+  const hParams = new URLSearchParams(hashStr);
+  const qParams = new URLSearchParams(queryStr);
+  if (hParams.get('q')) {
+    const decoded = decodeQrToken(hParams.get('q'));
+    if (decoded && decoded.c) {
+      closeQrScanner();
+      activeCloudCfg = decoded.b ? decoded : null;
+      document.getElementById('bindCodeInput').value = String(decoded.c).toUpperCase();
+      if ((document.getElementById('bindWorkerInput').value || '').trim() || currentWorker) {
+        showToast('✅ 掃碼成功！正在綁定公司…');
+        doBind(decoded.c, activeCloudCfg);
+      } else {
+        const errEl = document.getElementById('bindErr');
+        errEl.style.color = '#0F766E';
+        errEl.textContent = '✅ 掃碼成功！請輸入您的姓名後點「綁定公司並開始上班」。';
+        document.getElementById('bindWorkerInput').focus();
+      }
+      return true;
+    }
+  }
+  const code = hParams.get('c') || qParams.get('code') || (!txt.includes('://') ? txt : '');
+  const cleanCode = String(code || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  if (cleanCode && cleanCode.length <= 20) {
+    closeQrScanner();
+    document.getElementById('bindCodeInput').value = cleanCode;
+    activeCloudCfg = null;
+    if ((document.getElementById('bindWorkerInput').value || '').trim() || currentWorker) {
+      showToast('✅ 掃碼成功！綁定碼：' + cleanCode);
+      doBind(cleanCode, null);
+    } else {
+      const errEl = document.getElementById('bindErr');
+      errEl.style.color = '#0F766E';
+      errEl.textContent = '✅ 掃碼成功（' + cleanCode + '）！請輸入您的姓名後點「綁定公司並開始上班」。';
+      document.getElementById('bindWorkerInput').focus();
+    }
+    return true;
+  }
+  return false;
+}
+
+function closeQrScanner() {
+  if (qrTimer) { clearInterval(qrTimer); qrTimer = null; }
+  if (qrStream) {
+    qrStream.getTracks().forEach(t => { try { t.stop(); } catch (e) {} });
+    qrStream = null;
+  }
+  const vid = document.getElementById('qrVideo');
+  if (vid) vid.srcObject = null;
+  document.getElementById('qrModal').classList.add('hidden');
+}
+
+async function openQrScanner() {
+  document.getElementById('bindErr').textContent = '';
+  document.getElementById('qrHint').textContent = '正在啟動相機鏡頭…';
+  document.getElementById('qrModal').classList.remove('hidden');
+
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    document.getElementById('qrHint').textContent = '目前瀏覽器不支援直接開相機，請點下方「從相簿選二維碼」或用手機內建相機掃碼。';
+    return;
+  }
+  try {
+    qrStream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: { ideal: 'environment' } },
+      audio: false,
+    });
+    const vid = document.getElementById('qrVideo');
+    vid.srcObject = qrStream;
+    await vid.play();
+    document.getElementById('qrHint').textContent = '已開啟鏡頭，請對準主管電腦上的二維碼…';
+
+    const detector = ('BarcodeDetector' in window)
+      ? new window.BarcodeDetector({ formats: ['qr_code'] })
+      : null;
+
+    qrTimer = setInterval(async () => {
+      if (!vid.videoWidth || !vid.videoHeight) return;
+      try {
+        if (detector) {
+          const codes = await detector.detect(vid);
+          if (codes && codes.length && codes[0].rawValue) {
+            if (applyScannedQrText(codes[0].rawValue)) return;
+          }
+        }
+        if (typeof jsQR === 'function') {
+          qrCanvas.width = vid.videoWidth;
+          qrCanvas.height = vid.videoHeight;
+          const ctx2d = qrCanvas.getContext('2d', { willReadFrequently: true });
+          ctx2d.drawImage(vid, 0, 0, qrCanvas.width, qrCanvas.height);
+          const imgData = ctx2d.getImageData(0, 0, qrCanvas.width, qrCanvas.height);
+          const hit = jsQR(imgData.data, imgData.width, imgData.height, { inversionAttempts: 'dontInvert' });
+          if (hit && hit.data) {
+            applyScannedQrText(hit.data);
+          }
+        }
+      } catch (e) {}
+    }, 220);
+  } catch (err) {
+    document.getElementById('qrHint').textContent = '無法存取相機（請允許相機權限），或點下方「從相簿選二維碼」。';
+  }
+}
+
+function pickQrFromAlbum() {
+  const inp = document.getElementById('qrImageInput');
+  inp.value = '';
+  inp.click();
+}
+
+function decodeQrFromFile(ev) {
+  const file = ev.target.files && ev.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const img = new Image();
+    img.onload = () => {
+      if (!img.width || !img.height || typeof jsQR !== 'function') {
+        showToast('無法辨識此圖片中的二維碼');
+        return;
+      }
+      const scale = Math.min(1, 1000 / Math.max(img.width, img.height));
+      qrCanvas.width = Math.max(1, Math.round(img.width * scale));
+      qrCanvas.height = Math.max(1, Math.round(img.height * scale));
+      const ctx2d = qrCanvas.getContext('2d');
+      ctx2d.drawImage(img, 0, 0, qrCanvas.width, qrCanvas.height);
+      const imgData = ctx2d.getImageData(0, 0, qrCanvas.width, qrCanvas.height);
+      const hit = jsQR(imgData.data, imgData.width, imgData.height);
+      if (!hit || !hit.data || !applyScannedQrText(hit.data)) {
+        showToast('圖片中找不到有效的公司綁定二維碼');
+      }
+    };
+    img.src = reader.result;
+  };
+  reader.readAsDataURL(file);
+}
+
+const todayStr = new Date().toISOString().slice(0, 10);
+document.getElementById('lvStart').value = todayStr;
+document.getElementById('lvEnd').value = todayStr;
+
+(function boot() {
+  try {
+    const savedName = localStorage.getItem('aiwork_worker_name') || '';
+    if (savedName) setWorkerIdentity(savedName);
+  } catch (e) {}
+
+  const hash = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+  if (hash.get('q')) {
+    const decoded = decodeQrToken(hash.get('q'));
+    if (decoded && decoded.c) {
+      activeCloudCfg = decoded.b ? decoded : null;
+      document.getElementById('bindCodeInput').value = String(decoded.c).toUpperCase();
+      if (currentWorker) {
+        doBind(decoded.c, activeCloudCfg);
+      } else {
+        const errEl = document.getElementById('bindErr');
+        errEl.style.color = '#0F766E';
+        errEl.textContent = '✅ 已讀取公司二維碼，請輸入您的姓名後點「綁定公司並開始上班」。';
+        document.getElementById('bindWorkerInput').focus();
+      }
+      return;
+    }
+  }
+  if (hash.get('c')) {
+    const c = String(hash.get('c')).toUpperCase();
+    document.getElementById('bindCodeInput').value = c;
+    activeCloudCfg = null;
+    if (currentWorker) {
+      doBind(c, null);
+    } else {
+      const errEl = document.getElementById('bindErr');
+      errEl.style.color = '#0F766E';
+      errEl.textContent = '✅ 已讀取公司綁定碼（' + c + '），請輸入您的姓名後點「綁定公司並開始上班」。';
+      document.getElementById('bindWorkerInput').focus();
+    }
+    return;
+  }
+
+  try {
+    const savedC = localStorage.getItem('aiwork_bind_code');
+    const savedCfg = JSON.parse(localStorage.getItem('aiwork_cloud_cfg') || 'null');
+    if (savedC) {
+      activeCloudCfg = savedCfg && savedCfg.b ? savedCfg : null;
+      document.getElementById('bindCodeInput').value = savedC;
+      if (currentWorker) document.getElementById('bindWorkerInput').value = currentWorker;
+      if (isMobileIdleExpired()) {
+        document.getElementById('bindErr').textContent = '您已超過 14 天未使用，請點下方按鈕重新確認綁定。';
+        return;
+      }
+      touchMobileActivity(true);
+      doBind(savedC, activeCloudCfg);
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>

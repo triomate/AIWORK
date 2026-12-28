@@ -4,21 +4,65 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from dotenv import dotenv_values, load_dotenv
 
 from core.paths import get_env_file_path
+from core.sanitize import safe_float, safe_int
 from core.secret_store import decrypt_secret, encrypt_secret, is_encrypted_secret
 from core.version import DEFAULT_UPDATE_REPO
+
+DEFAULT_IDLE_REAUTH_DAYS = 30
 
 SECRET_ENV_KEYS = (
     "LLM_API_KEY",
     "EMBEDDING_API_KEY",
     "VIDEO_API_KEY",
     "UPDATE_GITHUB_TOKEN",
+    "MQTT_PASSWORD",
 )
+
+ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
+    ("quote", "報價方案"),
+    ("report", "標書情報"),
+    ("video", "腳本剪輯"),
+    ("image", "工程巡查"),
+    ("dispatch", "外勤派班打卡"),
+    ("hr", "人力資源"),
+    ("doc", "文檔歸檔"),
+    ("kb", "企業知識庫"),
+    ("log", "工作紀錄"),
+]
+
+INDUSTRY_PROFILES: dict[str, tuple[str, list[str]]] = {
+    "full": (
+        "全功能標準版（顯示全部模組）",
+        ["quote", "report", "video", "image", "dispatch", "hr", "doc", "kb", "log"],
+    ),
+    "engineering": (
+        "工程／機電公司模版（招標＋報價＋巡查＋人事）",
+        ["quote", "report", "image", "hr", "doc", "kb", "log"],
+    ),
+    "cleaning": (
+        "清潔／外判服務公司模版（派班打卡＋報價＋人事）",
+        ["dispatch", "quote", "hr", "doc", "kb", "log"],
+    ),
+    "property": (
+        "物業設施管理模版（派班打卡＋巡查＋報價＋人事）",
+        ["dispatch", "image", "quote", "hr", "doc", "kb", "log"],
+    ),
+    "general": (
+        "一般商務行政模版（報價＋人事＋文檔＋知識庫）",
+        ["quote", "hr", "doc", "kb", "log"],
+    ),
+    "custom": (
+        "自訂啟用模組（手動勾選）",
+        ["quote", "report", "video", "image", "dispatch", "hr", "doc", "kb", "log"],
+    ),
+}
 
 
 @dataclass
@@ -48,7 +92,52 @@ class AppConfig:
     update_repo: str = DEFAULT_UPDATE_REPO
     update_github_token: str = ""
     auto_check_updates: bool = True
+    industry_profile: str = "full"
+    enabled_modules: str = ""  # comma-separated module keys for custom profile
+    company_bind_code: str = "AIWORK88"  # short code for employee mobile MQTT binding
+    mqtt_broker_host: str = ""  # e.g. s6c2e6c2.aka.ap-southeast-1.emqxsl.com
+    mqtt_broker_port: int = 8883
+    mqtt_ws_port: int = 8084
+    mqtt_username: str = ""
+    mqtt_password: str = ""     # DPAPI encrypted in .env
+    mobile_sync_enabled: bool = False
+    last_active_at: str = ""    # ISO timestamp for sliding-session inactivity check
     extra: Dict[str, str] = field(default_factory=dict)
+
+    @property
+    def is_mqtt_configured(self) -> bool:
+        return bool((self.company_bind_code or "AIWORK88").strip())
+
+    def is_idle_expired(self, max_idle_days: int = DEFAULT_IDLE_REAUTH_DAYS, now: Optional[datetime] = None) -> bool:
+        """Return True only when the app has been untouched for longer than max_idle_days."""
+        raw = (self.last_active_at or "").strip()
+        if not raw:
+            return False
+        try:
+            last_dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return False
+        cur = now or datetime.now()
+        return (cur - last_dt) > timedelta(days=max_idle_days)
+
+    def touch_activity(self, save: bool = False, env_path: Optional[Path] = None, now: Optional[datetime] = None) -> None:
+        """Slide the last-active timestamp forward so active users never need to re-verify."""
+        self.last_active_at = (now or datetime.now()).isoformat(timespec="seconds")
+        if save:
+            try:
+                self.save_to_env(env_path)
+            except OSError:
+                pass
+
+    def get_enabled_module_keys(self) -> set[str]:
+        """Return active module keys based on selected industry template (always includes 'home')."""
+        profile = (self.industry_profile or "full").strip().lower()
+        if profile == "custom" and self.enabled_modules.strip():
+            keys = {k.strip().lower() for k in self.enabled_modules.split(",") if k.strip()}
+            keys.add("home")
+            return keys
+        _, preset_keys = INDUSTRY_PROFILES.get(profile, INDUSTRY_PROFILES["full"])
+        return {"home", *preset_keys}
 
     @property
     def is_live_llm(self) -> bool:
@@ -112,7 +201,7 @@ class AppConfig:
             # Only load default .env into os.environ (never pollute os.environ from custom temp env_path)
             if env_path is None:
                 load_dotenv(dotenv_path=target, override=False)
-            raw = dotenv_values(target)
+            raw = dotenv_values(target, interpolate=False)
             file_values = {k: (v or "") for k, v in raw.items() if k}
 
         def get(key: str, default: str = "") -> str:
@@ -125,17 +214,11 @@ class AppConfig:
                 return decrypt_secret(val) if key in SECRET_ENV_KEYS else val
             return default
 
-        def get_int(key: str, default: int) -> int:
-            try:
-                return int(get(key, str(default)))
-            except ValueError:
-                return default
+        def get_int(key: str, default: int, min_val: int | None = None, max_val: int | None = None) -> int:
+            return safe_int(get(key, str(default)), default=default, min_val=min_val, max_val=max_val)
 
-        def get_float(key: str, default: float) -> float:
-            try:
-                return float(get(key, str(default)))
-            except ValueError:
-                return default
+        def get_float(key: str, default: float, min_val: float | None = None, max_val: float | None = None) -> float:
+            return safe_float(get(key, str(default)), default=default, min_val=min_val, max_val=max_val)
 
         ai_mode = "mock" if force_mock else get("AI_MODE", "auto")
         cfg = cls(
@@ -144,23 +227,33 @@ class AppConfig:
             llm_api_key=get("LLM_API_KEY", ""),
             llm_model_name=get("LLM_MODEL_NAME", "qwen3.8-flash"),
             llm_vision_model=get("LLM_VISION_MODEL", "doubao-seed-2-1-pro-260915"),
-            llm_timeout_seconds=get_int("LLM_TIMEOUT_SECONDS", 60),
-            llm_max_retries=get_int("LLM_MAX_RETRIES", 2),
+            llm_timeout_seconds=get_int("LLM_TIMEOUT_SECONDS", 60, min_val=1, max_val=600),
+            llm_max_retries=get_int("LLM_MAX_RETRIES", 2, min_val=0, max_val=10),
             embedding_base_url=get("EMBEDDING_BASE_URL", ""),
             embedding_api_key=get("EMBEDDING_API_KEY", ""),
             embedding_model_name=get("EMBEDDING_MODEL_NAME", ""),
             video_api_base_url=get("VIDEO_API_BASE_URL", ""),
             video_api_key=get("VIDEO_API_KEY", ""),
             video_model_name=get("VIDEO_MODEL_NAME", "doubao-seedance-2-5-260628"),
-            video_timeout_seconds=get_int("VIDEO_TIMEOUT_SECONDS", 90),
+            video_timeout_seconds=get_int("VIDEO_TIMEOUT_SECONDS", 90, min_val=1, max_val=600),
             company_name=get("COMPANY_NAME", "示範企業科技有限公司"),
             default_currency=get("DEFAULT_CURRENCY", "HKD"),
-            default_tax_rate=get_float("DEFAULT_TAX_RATE", 0.05),
+            default_tax_rate=get_float("DEFAULT_TAX_RATE", 0.05, min_val=0.0, max_val=1.0),
             enable_web_search=get("ENABLE_WEB_SEARCH", "true").strip().lower() not in ("0", "false", "no", "off"),
             quote_template_path=get("QUOTE_TEMPLATE_PATH", ""),
             update_repo=get("UPDATE_REPO", DEFAULT_UPDATE_REPO),
             update_github_token=get("UPDATE_GITHUB_TOKEN", ""),
             auto_check_updates=get("AUTO_CHECK_UPDATES", "true").strip().lower() not in ("0", "false", "no", "off"),
+            industry_profile=get("INDUSTRY_PROFILE", "full").strip().lower() or "full",
+            enabled_modules=get("ENABLED_MODULES", ""),
+            company_bind_code=get("COMPANY_BIND_CODE", "AIWORK88").strip().upper() or "AIWORK88",
+            mqtt_broker_host=get("MQTT_BROKER_HOST", ""),
+            mqtt_broker_port=get_int("MQTT_BROKER_PORT", 8883, min_val=1, max_val=65535),
+            mqtt_ws_port=get_int("MQTT_WS_PORT", 8084, min_val=1, max_val=65535),
+            mqtt_username=get("MQTT_USERNAME", ""),
+            mqtt_password=get("MQTT_PASSWORD", ""),
+            mobile_sync_enabled=get("MOBILE_SYNC_ENABLED", "false").lower() == "true",
+            last_active_at=get("LAST_ACTIVE_AT", ""),
         )
         # Auto-migrate any plaintext API keys in the default runtime .env to DPAPI encrypted storage
         if (
@@ -215,6 +308,16 @@ class AppConfig:
             "UPDATE_REPO": str(self.update_repo or DEFAULT_UPDATE_REPO).replace("\r", "").replace("\n", "").strip(),
             "UPDATE_GITHUB_TOKEN": str(self.update_github_token or "").replace("\r", "").replace("\n", "").strip(),
             "AUTO_CHECK_UPDATES": "true" if self.auto_check_updates else "false",
+            "INDUSTRY_PROFILE": str(self.industry_profile or "full").replace("\r", "").replace("\n", "").strip(),
+            "ENABLED_MODULES": str(self.enabled_modules or "").replace("\r", "").replace("\n", "").strip(),
+            "COMPANY_BIND_CODE": str(self.company_bind_code or "AIWORK88").replace("\r", "").replace("\n", "").strip().upper(),
+            "MQTT_BROKER_HOST": str(self.mqtt_broker_host or "").replace("\r", "").replace("\n", "").strip(),
+            "MQTT_BROKER_PORT": str(self.mqtt_broker_port),
+            "MQTT_WS_PORT": str(self.mqtt_ws_port),
+            "MQTT_USERNAME": str(self.mqtt_username or "").replace("\r", "").replace("\n", "").strip(),
+            "MQTT_PASSWORD": str(self.mqtt_password or "").replace("\r", "").replace("\n", "").strip(),
+            "MOBILE_SYNC_ENABLED": "true" if self.mobile_sync_enabled else "false",
+            "LAST_ACTIVE_AT": str(self.last_active_at or "").replace("\r", "").replace("\n", "").strip(),
         }
         lines = ["# 本機環境設定檔（由桌面工作台自動儲存，金鑰已以系統級 DPAPI 加密保護）"]
         for k, v in env_updates.items():

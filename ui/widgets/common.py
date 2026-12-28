@@ -8,19 +8,26 @@ import sys
 from pathlib import Path
 from typing import Iterable, List, Set
 
-from PySide6.QtCore import QPoint, QRect, QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, QRect, QSize, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QDragEnterEvent, QDropEvent, QPainter, QPalette, QPen
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
     QLabel,
     QLayout,
     QListWidget,
     QListWidgetItem,
     QMenu,
     QMessageBox,
+    QPushButton,
     QSizePolicy,
     QStyle,
     QTableWidget,
+    QToolTip,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -83,20 +90,185 @@ def show_export_success_dialog(
         reveal_in_file_manager(primary_file)
 
 
+class _ResponsiveTableFitFilter(QObject):
+    """Automatically scales Interactive QTableWidget columns to fit visible viewport width.
+
+    Prevents right-side columns from being clipped behind neighboring QSplitter panels on any screen size,
+    while still allowing manual header drag and showing full cell text on hover.
+    """
+
+    _COMPACT_HEADERS = frozenset({"單號", "鏡頭", "秒數", "狀態", "單位", "數量", "勾選", "序號", "等級", "天數", "幣別"})
+
+    def __init__(self, table: QTableWidget) -> None:
+        super().__init__(table)
+        self._table = table
+        self._applying = False
+        self._user_resized = False
+        self._weights: list[float] | None = None
+        table.viewport().installEventFilter(self)
+        hdr = table.horizontalHeader()
+        hdr.sectionResized.connect(self._on_section_resized)
+        hdr.sectionDoubleClicked.connect(self._reset_auto_fit)
+
+    def _on_section_resized(self, _idx: int, _old: int, _new: int) -> None:
+        if not self._applying and QApplication.mouseButtons() != Qt.MouseButton.NoButton:
+            self._user_resized = True
+
+    def _reset_auto_fit(self, _idx: int) -> None:
+        self._user_resized = False
+        self.fit_now()
+
+    def _compute_weights(self, visible_cols: list[int]) -> list[float]:
+        weights: list[float] = []
+        for c in visible_cols:
+            hi = self._table.horizontalHeaderItem(c)
+            title = hi.text().strip() if hi else ""
+            w = self._table.columnWidth(c)
+            if title in self._COMPACT_HEADERS:
+                weights.append(0.75)
+            elif w > 0 and w != 100:
+                weights.append(max(0.95, min(2.6, w / 95.0)))
+            elif len(title) >= 4:
+                weights.append(1.5)
+            else:
+                weights.append(1.1)
+        return weights
+
+    def fit_now(self) -> None:
+        if self._applying or self._user_resized:
+            return
+        t = self._table
+        col_cnt = t.columnCount()
+        if col_cnt <= 0:
+            return
+        hdr = t.horizontalHeader()
+        visible_cols = [c for c in range(col_cnt) if not t.isColumnHidden(c)]
+        if not visible_cols:
+            return
+        # Only auto-fit when interactive columns are present (Stretch tables already fit)
+        if all(hdr.sectionResizeMode(c) == QHeaderView.ResizeMode.Stretch for c in visible_cols):
+            return
+        vp_w = t.viewport().width()
+        if vp_w <= 80:
+            return
+
+        if self._weights is None or len(self._weights) != len(visible_cols):
+            self._weights = self._compute_weights(visible_cols)
+
+        avail = max(80, vp_w - 2)
+        min_w = min(46, max(28, avail // len(visible_cols)))
+        total_wt = sum(self._weights) or float(len(visible_cols))
+
+        widths = [max(min_w, int(avail * (wt / total_wt))) for wt in self._weights]
+        diff = avail - sum(widths)
+        if widths:
+            widths[-1] = max(min_w, widths[-1] + diff)
+
+        self._applying = True
+        try:
+            for c, w in zip(visible_cols, widths):
+                if hdr.sectionResizeMode(c) == QHeaderView.ResizeMode.Interactive:
+                    t.setColumnWidth(c, w)
+        finally:
+            self._applying = False
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:
+        etype = event.type()
+        if etype in (QEvent.Type.Resize, QEvent.Type.Show):
+            QTimer.singleShot(0, self.fit_now)
+        elif etype == QEvent.Type.ToolTip:
+            pos = event.pos()  # type: ignore[attr-defined]
+            idx = self._table.indexAt(pos)
+            if idx.isValid():
+                item = self._table.item(idx.row(), idx.column())
+                if item and item.text().strip():
+                    tip = item.toolTip().strip() or item.text().strip()
+                    QToolTip.showText(event.globalPos(), tip, self._table)  # type: ignore[attr-defined]
+                    return True
+        return super().eventFilter(obj, event)
+
+
 def configure_accessible_table(table: QTableWidget) -> None:
-    """Apply senior-friendly ergonomics to native QTableWidget: alternating rows and comfortable row height."""
+    """Apply senior-friendly ergonomics and responsive auto-fit to native QTableWidget."""
     table.setAlternatingRowColors(True)
     table.verticalHeader().setDefaultSectionSize(34)
     table.verticalHeader().setVisible(False)
     table.setWordWrap(False)
+    table.setTextElideMode(Qt.TextElideMode.ElideRight)
+    table.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+    if not hasattr(table, "_responsive_fit_filter"):
+        table._responsive_fit_filter = _ResponsiveTableFitFilter(table)  # type: ignore[attr-defined]
 
 
-def create_step_guide(steps_text: str) -> QLabel:
-    """Create a calm, high-contrast 1-2-3 desktop operation guide strip."""
-    lbl = QLabel(steps_text)
-    lbl.setObjectName("StepGuideLabel")
-    lbl.setWordWrap(True)
-    return lbl
+class DismissibleGuideBar(QFrame):
+    """Compact single-line operation hint strip with a one-click dismiss button."""
+
+    def __init__(self, steps_text: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("StepGuideBar")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 4, 6, 4)
+        lay.setSpacing(8)
+
+        self._label = QLabel(steps_text)
+        self._label.setObjectName("StepGuideLabel")
+        self._label.setWordWrap(True)
+        lay.addWidget(self._label, 1)
+
+        self._btn_close = QPushButton("✕")
+        self._btn_close.setProperty("ghost", True)
+        self._btn_close.setFixedSize(24, 24)
+        self._btn_close.setToolTip("收合操作提示")
+        self._btn_close.clicked.connect(self.hide)
+        lay.addWidget(self._btn_close, 0, Qt.AlignmentFlag.AlignTop)
+
+    def setText(self, text: str) -> None:
+        self._label.setText(text)
+
+    def text(self) -> str:
+        return self._label.text()
+
+
+def create_step_guide(steps_text: str) -> DismissibleGuideBar:
+    """Create a calm, dismissible 1-2-3 desktop operation guide strip."""
+    return DismissibleGuideBar(steps_text)
+
+
+class CollapsibleSection(QWidget):
+    """Clean collapsible panel to hide advanced/low-frequency controls by default."""
+
+    def __init__(
+        self,
+        title: str,
+        expanded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._title = title
+        root = QVBoxLayout(self)
+        root.setContentsMargins(0, 4, 0, 0)
+        root.setSpacing(6)
+
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setCheckable(True)
+        self.toggle_btn.setChecked(expanded)
+        self.toggle_btn.setProperty("ghost", True)
+        self.toggle_btn.setStyleSheet("text-align: left; padding: 4px 6px; font-weight: 700;")
+        self.toggle_btn.toggled.connect(self._on_toggled)
+        root.addWidget(self.toggle_btn)
+
+        self.content = QWidget()
+        self.content_layout = QVBoxLayout(self.content)
+        self.content_layout.setContentsMargins(2, 2, 2, 4)
+        self.content_layout.setSpacing(6)
+        self.content.setVisible(expanded)
+        root.addWidget(self.content)
+        self._on_toggled(expanded)
+
+    def _on_toggled(self, checked: bool) -> None:
+        arrow = "▾" if checked else "▸"
+        self.toggle_btn.setText(f"{arrow}  {self._title}")
+        self.content.setVisible(checked)
 
 
 class FlowLayout(QLayout):

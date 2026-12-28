@@ -118,7 +118,6 @@ class VideoStudioView(BaseModuleView):
         btn_gen.setProperty("primary", True)
         btn_gen.clicked.connect(self.on_run_action)
         self.btn_video = QPushButton()
-        self.btn_video.setProperty("teal", True)
         self.btn_video.clicked.connect(self.on_export_action)
         self.btn_cut_source = QPushButton("剪輯已下載原片 (.mp4)")
         self.btn_cut_source.setVisible(False)
@@ -251,7 +250,6 @@ class VideoStudioView(BaseModuleView):
         btn_detect_clips.setProperty("primary", True)
         btn_detect_clips.clicked.connect(self._on_detect_highlights)
         self.btn_render_reel = QPushButton("2. 一鍵剪輯成短片 (.mp4)")
-        self.btn_render_reel.setProperty("teal", True)
         self.btn_render_reel.setEnabled(False)
         self.btn_render_reel.clicked.connect(self._on_render_highlight_reel)
         param_bar.addWidget(btn_detect_clips)
@@ -277,13 +275,13 @@ class VideoStudioView(BaseModuleView):
         is_live = self.service.video_adapter.is_live
         model_name = self.service.video_adapter.config.video_model_name or "影片生成模型"
         export_btn_label = (
-            "2. 調用 AI 模型生成影片" if is_live else "2. 匯出分鏡與 Prompt 製作包"
+            "2. 一鍵生成 AI 影片" if is_live else "2. 匯出分鏡腳本與製作包"
         )
         self.btn_video.setText(export_btn_label)
         self.btn_video.setToolTip(
-            f"調用 API 影片生成模型（{model_name}）生成真實 AI 影片並自動下載成 MP4"
+            "使用 AI 自動生成影片並下載成 MP4"
             if is_live
-            else "請先在系統設定填入 API 金鑰與影片模型名稱以啟用 AI 生成影片"
+            else "請先在系統設定啟用 AI 影片功能"
         )
         self.step_guide.setText(
             f"操作步驟：1. 左側填寫主題（或由「標書情報」一鍵送入素材）並產生分鏡  →  "
@@ -637,7 +635,7 @@ class VideoStudioView(BaseModuleView):
         elif res.status == "error_degraded":
             show_friendly_error(
                 self,
-                "AI 影片生成 API 回傳異常",
+                "AI 影片生成失敗",
                 res.message,
                 f"已為您保留完整分鏡與 Prompt 製作包：{res.pack_md_path}\n請檢查系統設定中的 API 網址、金鑰餘額與影片模型名稱是否支援影片生成路由。",
             )

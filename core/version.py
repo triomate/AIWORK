@@ -3,6 +3,6 @@
 from __future__ import annotations
 
 APP_NAME = "AIWORK"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.11"
 DEFAULT_UPDATE_REPO = "triomate/AIWORK"
 APP_EXECUTABLE_NAME = "AIWORK.exe"
