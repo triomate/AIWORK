@@ -349,30 +349,31 @@ class FieldDispatchView(BaseModuleView):
 
         root.addWidget(
             create_step_guide(
-                "外勤派班與照片打卡：點綠色「開啟手機打卡」，讓員工掃描「員工綁定 QR Code」或輸入公司碼，即可用手機拍照上傳多張完工照。"
+                "外勤打卡 4 步順序：① 開啟手機打卡 → ② 讓員工掃「員工綁定 QR Code」綁定公司 → ③ 點「新增派班任務」指派工作 → ④ 員工拍照回傳後於右側核對驗收。"
             )
         )
 
-        # ---- Top Bar: Simple QR & Mobile Check-in controls ----
+        # ---- Top Bar: Numbered 1 -> 2 -> 3 Workflow Order ----
         bar = FlowLayout(h_spacing=8, v_spacing=6)
 
-        btn_new = QPushButton("新增派班任務")
-        btn_new.setProperty("primary", True)
-        btn_new.clicked.connect(self._on_new_dispatch)
-        bar.addWidget(btn_new)
-
-        self.btn_mqtt_sync = QPushButton("開啟手機打卡")
+        self.btn_mqtt_sync = QPushButton("① 開啟手機打卡")
         self.btn_mqtt_sync.setCheckable(True)
         self.btn_mqtt_sync.setProperty("teal", True)
-        self.btn_mqtt_sync.setToolTip("開啟後，員工手機就能即時收到派班並拍照回傳完工照")
+        self.btn_mqtt_sync.setToolTip("步驟 1：開啟後，員工手機就能即時收到派班並拍照回傳完工照")
         self.btn_mqtt_sync.toggled.connect(self._on_toggle_mqtt)
         bar.addWidget(self.btn_mqtt_sync)
 
-        self.btn_show_qr = QPushButton("員工綁定 QR Code")
+        self.btn_show_qr = QPushButton("② 員工綁定 QR Code")
         self.btn_show_qr.setProperty("ghost", True)
-        self.btn_show_qr.setToolTip("顯示公司專屬二維碼與公司碼，讓清潔／外勤員工一掃即綁定")
+        self.btn_show_qr.setToolTip("步驟 2：顯示公司專屬二維碼與公司碼，讓清潔／外勤員工一掃即綁定")
         self.btn_show_qr.clicked.connect(self._on_show_bind_qr)
         bar.addWidget(self.btn_show_qr)
+
+        btn_new = QPushButton("③ 新增派班任務")
+        btn_new.setProperty("primary", True)
+        btn_new.setToolTip("步驟 3：指派任務給已綁定公司的員工")
+        btn_new.clicked.connect(self._on_new_dispatch)
+        bar.addWidget(btn_new)
 
         btn_more = QPushButton("⋯ 更多操作")
         btn_more.setProperty("ghost", True)
@@ -439,7 +440,7 @@ class FieldDispatchView(BaseModuleView):
         in_col.setSpacing(4)
         self.lbl_in_title = QLabel("到場打卡照")
         self.lbl_in_title.setStyleSheet("font-size: 9.5pt; font-weight: 700; color: #475569;")
-        self.img_checkin = _ClickableThumb("尚未打卡", w=182, h=160)
+        self.img_checkin = _ClickableThumb("尚未打卡", w=168, h=118)
         self.img_checkin.clicked.connect(lambda: self._open_full_photo(self.img_checkin._photo_paths, "到場打卡照"))
         in_col.addWidget(self.lbl_in_title)
         in_col.addWidget(self.img_checkin)
@@ -449,7 +450,7 @@ class FieldDispatchView(BaseModuleView):
         out_col.setSpacing(4)
         self.lbl_out_title = QLabel("完工驗收照")
         self.lbl_out_title.setStyleSheet("font-size: 9.5pt; font-weight: 700; color: #0F766E;")
-        self.img_checkout = _ClickableThumb("尚未上傳\n完工照", w=182, h=160)
+        self.img_checkout = _ClickableThumb("尚未上傳\n完工照", w=168, h=118)
         self.img_checkout.clicked.connect(lambda: self._open_full_photo(self.img_checkout._photo_paths, "完工驗收照"))
         out_col.addWidget(self.lbl_out_title)
         out_col.addWidget(self.img_checkout)
@@ -610,6 +611,10 @@ class FieldDispatchView(BaseModuleView):
             self.stop_mqtt_sync()
 
     def stop_mqtt_sync(self, persist: bool = True) -> None:
+        mqtt_worker = getattr(self, "_mqtt_worker", None)
+        if mqtt_worker is not None:
+            self._mqtt_worker = None
+            self._retire_worker(mqtt_worker, wait_ms=1500)
         self._mqtt_sync.stop()
         if persist and self.service.config.mobile_sync_enabled:
             self.service.config.mobile_sync_enabled = False

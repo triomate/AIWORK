@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import json
 import re
 import shutil
 from dataclasses import asdict, dataclass, field
@@ -469,7 +470,21 @@ class DocOrganizerService:
     @staticmethod
     def _safe_target_subdir(target_root: Path, subfolder: str) -> Path:
         root = target_root.resolve()
-        parts = [_sanitize_folder_name(p, "") for p in re.split(r"[/\\]+", str(subfolder or "").strip()) if p.strip() and p.strip() not in (".", "..")]
+        raw_sub = str(subfolder or "").strip().strip("\"'「」『』")
+        # If LLM returned an absolute path under root (e.g. "D:\\work\\AI\\新資料夾"), strip root prefix cleanly
+        if re.match(r"^[A-Za-z]:[/\\]", raw_sub):
+            try:
+                cand = Path(raw_sub).resolve()
+                if cand == root:
+                    raw_sub = ""
+                elif root in cand.parents:
+                    raw_sub = str(cand.relative_to(root))
+                else:
+                    # Drop drive letter prefix rather than creating a bogus "D" folder
+                    raw_sub = Path(raw_sub).name
+            except Exception:
+                raw_sub = Path(raw_sub).name
+        parts = [_sanitize_folder_name(p, "") for p in re.split(r"[/\\]+", raw_sub) if p.strip() and p.strip() not in (".", "..")]
         parts = [p for p in parts if p]
         dest = root.joinpath(*parts) if parts else root
         dest_res = dest.resolve()
@@ -518,6 +533,8 @@ class DocOrganizerService:
                 "4. group_by_category: args={}\n"
                 "5. create_folder: args={\"target_subfolder\": \"資料夾名\"}\n"
                 "注意：extension 填如 '.pdf' 或空字串；keyword 填檔名／公司／類型關鍵字或空字串。"
+                "target_subfolder 只能填相對子資料夾名稱（如 '新建資料夾' 或 '2026報價'），絕不可包含磁碟機代號（如 D:\\）。"
+                "若使用者要求「在某路徑新建一個資料夾並把檔案放進去」，target_subfolder 請填具體子資料夾名（未命名時填 '新建資料夾'）。"
                 "只回傳純 JSON 陣列 [{\"tool\": ..., \"args\": {...}}]，不可輸出多餘文字。"
             )
             usr_prompt = f"目前待處理檔案：{json.dumps(files_brief, ensure_ascii=False)}\n使用者需求：{cmd}"
@@ -544,16 +561,30 @@ class DocOrganizerService:
                 ext = e
                 break
 
-        target = "AI歸檔結果"
+        target = "新建資料夾" if any(k in cmd for k in ("新建", "建立", "新增")) else "AI歸檔結果"
+        m_new = re.search(
+            r"(?:新建|建立|新增)(?:一個|個)?[「『\"']?([^\s，,。；;「」『』\"'並把將放移]+?)(?:並把|並將|把|將|放|移|$)",
+            cmd,
+        )
+        if m_new:
+            cand_new = m_new.group(1).strip()
+            if cand_new and cand_new not in ("資料夾", "文件夾", "目錄"):
+                target = cand_new
         m_dest = re.search(r"(?:移到|調到|搬到|放到|複製到|存到|歸檔到|轉移到)\s*[「『\"']?([^\s，,。；;「」『』\"']+)[」』\"']?", cmd)
         if m_dest:
-            target = m_dest.group(1).strip()
+            cand_target = m_dest.group(1).strip()
+            if cand_target not in ("當中", "里面", "裡面", "裡", "中", "這裡", "這裏", "該資料夾", "該文件夾", "進去", "裡面去", "裏面"):
+                target = cand_target
 
         keyword = ""
         m_kw = re.search(r"(?:把|將)(?:所有|全部)?(?:含有?|包含|跟|關於)?\s*([^\s，,。；;]+?)\s*(?:有關)?(?:的)?(?:檔案|文件|單|資料|pdf|word|excel|docx|doc|xlsx)?(?:移到|調到|搬到|放到|複製到|存到|歸檔到|轉移到)", cmd, re.I)
         if m_kw:
             cand_kw = m_kw.group(1).strip()
-            for noise in ("所有", "全部", "PDF", "pdf", "Word", "word", "Excel", "excel", "DOC", "doc", "DOCX", "docx", "這些", "檔案", "文件"):
+            for noise in (
+                "所有", "全部", "PDF", "pdf", "Word", "word", "Excel", "excel", "DOC", "doc", "DOCX", "docx",
+                "這些", "檔案", "文件", "文檔", "資料", "待整理檔案", "待整理文件", "待整理文檔",
+                "待分配檔案", "待分配文件", "待分配文檔", "待處理檔案", "待處理文件", "待處理文檔",
+            ):
                 if cand_kw == noise:
                     cand_kw = ""
                     break
@@ -571,9 +602,28 @@ class DocOrganizerService:
         analyzed_items: Optional[List[DocOrganizeItem]] = None,
     ) -> Dict[str, Any]:
         """Interpret natural-language file request and invoke preset sandboxed file tools."""
-        root = Path(target_root)
-        root.mkdir(parents=True, exist_ok=True)
         paths = [Path(p) for p in file_paths if Path(p).exists() and Path(p).is_file()]
+        cmd_str = str(command or "")
+        # Honor explicit Windows path in user's command (stops before Chinese action verbs, preserves names like 協和工程)
+        m_win_dir = re.search(
+            r"([A-Za-z]:\\[^\s，,。；;「」『』\"']+?)(?=(?:新建|建立|新增|並把|並將|把|將|移到|放到|裡|裏|中|\s|$))",
+            cmd_str,
+        )
+        explicit_root: Optional[Path] = None
+        if m_win_dir:
+            cand_root = Path(m_win_dir.group(1).rstrip("\\/")).resolve()
+            low_r = str(cand_root).lower()
+            blocked_prefixes = ("c:\\windows", "c:\\program files", "c:\\programdata")
+            if not any(low_r.startswith(b) for b in blocked_prefixes) and cand_root.anchor and Path(cand_root.anchor).exists():
+                explicit_root = cand_root
+
+        if explicit_root is not None:
+            root = explicit_root
+        elif paths and any(k in cmd_str for k in ("原地", "原資料夾", "原文件夾", "同目錄")):
+            root = paths[0].parent
+        else:
+            root = Path(target_root)
+        root.mkdir(parents=True, exist_ok=True)
         items_by_path: Dict[str, DocOrganizeItem] = {
             str(Path(it.source_path).resolve()): it for it in (analyzed_items or [])
         }
@@ -655,6 +705,17 @@ class DocOrganizerService:
                 summary=f"呼叫工具 {', '.join(used_tools)}，處理 {len(actions)} 項",
                 output_path=str(root.resolve()),
             )
+            try:
+                dest_names = sorted({Path(a["dest"]).parent.name for a in actions if a.get("dest")})[:3]
+                if dest_names:
+                    self.db.record_user_habit(
+                        domain="doc",
+                        habit_key=f"doc_route:{'_'.join(dest_names)}",
+                        instruction=f"文件歸檔習慣：指令「{command[:28]}」對應目標資料夾「{'、'.join(dest_names)}」",
+                        source="auto",
+                    )
+            except Exception:
+                pass
         msg = (
             f"已透過預設工具（{', '.join(used_tools)}）完成 {len(actions)} 項檔案整理。"
             if actions

@@ -12,7 +12,10 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
+import shutil
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -38,6 +41,7 @@ _CATEGORY_HINTS: List[Tuple[str, Tuple[str, ...]]] = [
     ("耗材與垃圾袋", ("垃圾袋", "紙巾", "抹手紙", "廁紙", "手套", "口罩", "海綿", "濾網", "香薰")),
 ]
 
+_IN_WORDS = ("進貨", "入庫", "補貨", "購入", "買了", "剛買", "採購", "新增")
 _OUT_WORDS = ("領用", "領走", "領了", "消耗", "用掉", "用了", "出庫", "拿走", "發出", "扣除", "減少")
 _SET_WORDS = ("盤點", "剩餘", "剩下", "實盤", "清點剩", "目前剩", "改為", "設為")
 
@@ -99,12 +103,14 @@ def parse_inventory_dialogue_deterministic(text: str) -> List[Dict[str, Any]]:
         return s.strip()
 
     for clause in clauses:
-        # Check per-clause mode override
+        # Check per-clause mode override (explicit in/out/set beats global mode)
         c_mode = mode
         if any(w in clause for w in _SET_WORDS):
             c_mode = "set"
         elif any(w in clause for w in _OUT_WORDS):
             c_mode = "out"
+        elif any(w in clause for w in _IN_WORDS):
+            c_mode = "in"
         c_loc = _extract_location(clause) or location
         work_clause = re.sub(
             r"(?:放(?:在|進|入)?|存(?:放|在)|入)[\u4e00-\u9fffA-Za-z0-9]{1,12}(?:倉|庫|室|間|點|樓|廣場|大廈)",
@@ -164,6 +170,75 @@ class InventoryService:
         p.parent.mkdir(parents=True, exist_ok=True)
         return p
 
+    @property
+    def photos_dir(self) -> Path:
+        p = self.csv_path.parent / "photos"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    @staticmethod
+    def get_item_photos(item: Dict[str, Any]) -> List[str]:
+        raw = str(item.get("photo_paths") or "").strip()
+        if not raw:
+            return []
+        try:
+            arr = json.loads(raw)
+            if isinstance(arr, list):
+                return [str(x) for x in arr if str(x).strip()]
+        except Exception:
+            pass
+        return [raw]
+
+    _ALLOWED_PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    _MAX_PHOTO_BYTES = 20 * 1024 * 1024  # 20 MB per photo
+
+    def _archive_photo_files(self, prefix: str, src_paths: List[Path | str]) -> List[str]:
+        """Validate image extension & size (<=20 MB) and copy once into data/inventory/photos/."""
+        archived: List[str] = []
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for idx, raw_p in enumerate(src_paths, start=1):
+            src = Path(raw_p)
+            if not src.exists() or not src.is_file():
+                continue
+            ext = src.suffix.lower()
+            if ext not in self._ALLOWED_PHOTO_EXTS:
+                continue
+            try:
+                sz = src.stat().st_size
+            except OSError:
+                continue
+            if sz <= 0 or sz > self._MAX_PHOTO_BYTES:
+                continue
+            dst = self.photos_dir / f"{prefix}_{stamp}_{idx}{ext}"
+            seq = 1
+            while dst.exists():
+                dst = self.photos_dir / f"{prefix}_{stamp}_{idx}_{seq}{ext}"
+                seq += 1
+            shutil.copy2(src, dst)
+            archived.append(str(dst.resolve()))
+        return archived
+
+    def attach_photos(
+        self,
+        item_id: int,
+        src_paths: List[Path | str],
+        note: str = "",
+    ) -> Tuple[Dict[str, Any], Path]:
+        """Copy selected valid images into permanent data/inventory/photos/ archive and bind to item."""
+        archived = self._archive_photo_files(f"inv_{item_id}", src_paths)
+        if not archived:
+            raise ValueError("所選檔案不是有效圖片（僅支援 JPG/PNG/WEBP/BMP，且單張上限 20 MB）。")
+        saved = self.db.attach_inventory_photos(item_id, archived, note=note)
+        csv_p = self.sync_csv()
+        self.db.log_task(
+            "物資清點庫存",
+            f"物資匯入照片：{saved['name']} (+{len(archived)} 張)",
+            "完成",
+            note or f"已匯入 {len(archived)} 張庫存現場／單據照片",
+            archived[0],
+        )
+        return saved, csv_p
+
     def list_items(self) -> List[Dict[str, Any]]:
         return self.db.list_inventory_items()
 
@@ -183,13 +258,15 @@ class InventoryService:
         items = self.list_items()
         with target.open("w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["物資編號", "品名", "分類", "現有庫存", "單位", "安全庫存", "庫存狀態", "存放位置", "最近備註", "更新時間"])
+            writer.writerow(["物資編號", "品名", "分類", "現有庫存", "單位", "安全庫存", "庫存狀態", "存放位置", "照片", "最近備註", "更新時間"])
             for it in items:
                 qty = float(it.get("quantity") or 0)
                 min_s = float(it.get("min_stock") or 5)
                 status = "庫存偏低" if qty <= min_s else "正常"
                 qty_txt = f"{qty:g}"
                 min_txt = f"{min_s:g}"
+                photos = self.get_item_photos(it)
+                photo_col = f"{len(photos)} 張 ({'; '.join(Path(p).name for p in photos[-3:])})" if photos else "無"
                 writer.writerow([
                     it.get("item_id", ""),
                     sanitize_csv_cell(str(it.get("name") or "")),
@@ -199,6 +276,7 @@ class InventoryService:
                     min_txt,
                     status,
                     sanitize_csv_cell(str(it.get("location") or "")),
+                    sanitize_csv_cell(photo_col),
                     sanitize_csv_cell(str(it.get("last_note") or "")),
                     sanitize_csv_cell(str(it.get("updated_at") or "")),
                 ])
@@ -230,7 +308,7 @@ class InventoryService:
                     qty = float(obj.get("qty", 0))
                 except (TypeError, ValueError):
                     continue
-                if not name or qty < 0:
+                if not name or not math.isfinite(qty) or qty < 0:
                     continue
                 mode = str(obj.get("mode") or "in").strip().lower()
                 if mode not in ("in", "out", "set"):
@@ -248,20 +326,33 @@ class InventoryService:
         except Exception:
             return []
 
-    def process_dialogue(self, text: str) -> Tuple[List[Dict[str, Any]], Path, str]:
-        """Parse natural-language inventory message, update SQLite, and auto-sync CSV."""
+    def process_dialogue(
+        self,
+        text: str,
+        photo_paths: Optional[List[Path | str]] = None,
+    ) -> Tuple[List[Dict[str, Any]], Path, str]:
+        """Parse natural-language inventory message, update SQLite, archive optional proof photos, and sync CSV."""
         entries = self._parse_with_llm(text) or parse_inventory_dialogue_deterministic(text)
         if not entries:
             return [], self.sync_csv(), "未能從輸入中辨識出物資與數量，請試著寫例如：「進貨 20 瓶漂白水、10 支拖把放總倉」。"
 
         updated: List[Dict[str, Any]] = []
         summary_parts: List[str] = []
+        rejected_parts: List[str] = []
+        existing_map = {
+            str(it.get("name") or "").strip().lower(): it for it in self.list_items()
+        }
         for e in entries:
             mode = e["mode"]
             qty = float(e["qty"])
+            if not math.isfinite(qty) or qty < 0:
+                rejected_parts.append(f"「{e['name']}」數量無效，已略過")
+                continue
+            cur_it = existing_map.get(str(e["name"]).strip().lower())
+            canonical_name = str(cur_it["name"]) if cur_it else e["name"]
             if mode == "set":
                 saved = self.db.adjust_inventory_item(
-                    name=e["name"],
+                    name=canonical_name,
                     set_qty=qty,
                     unit=e["unit"],
                     category=e["category"],
@@ -269,10 +360,22 @@ class InventoryService:
                     note=e["note"],
                     action="盤點",
                 )
+                existing_map[str(saved["name"]).strip().lower()] = saved
                 summary_parts.append(f"{saved['name']} 盤點為 {saved['quantity']:g}{saved['unit']}")
             elif mode == "out":
+                if qty <= 0:
+                    rejected_parts.append(f"「{e['name']}」領用數量必須大於 0")
+                    continue
+                if cur_it is None:
+                    rejected_parts.append(f"庫存中尚無「{e['name']}」，無法領用 {qty:g}{e['unit']}（請先入庫）")
+                    continue
+                cur_qty = float(cur_it.get("quantity") or 0.0)
+                if cur_qty <= 0 or cur_qty < qty:
+                    unit_disp = str(cur_it.get("unit") or e["unit"])
+                    rejected_parts.append(f"「{canonical_name}」目前庫存 {cur_qty:g}{unit_disp}，不足以領用 {qty:g}{e['unit']}")
+                    continue
                 saved = self.db.adjust_inventory_item(
-                    name=e["name"],
+                    name=canonical_name,
                     delta=-qty,
                     unit=e["unit"],
                     category=e["category"],
@@ -280,10 +383,11 @@ class InventoryService:
                     note=e["note"],
                     action="領用出庫",
                 )
+                existing_map[str(saved["name"]).strip().lower()] = saved
                 summary_parts.append(f"{saved['name']} -{qty:g}{saved['unit']}（餘 {saved['quantity']:g}）")
             else:
                 saved = self.db.adjust_inventory_item(
-                    name=e["name"],
+                    name=canonical_name,
                     delta=qty,
                     unit=e["unit"],
                     category=e["category"],
@@ -291,12 +395,47 @@ class InventoryService:
                     note=e["note"],
                     action="入庫",
                 )
+                existing_map[str(saved["name"]).strip().lower()] = saved
                 summary_parts.append(f"{saved['name']} +{qty:g}{saved['unit']}（現有 {saved['quantity']:g}）")
             updated.append(saved)
+            try:
+                self.db.record_user_habit(
+                    domain="inventory",
+                    habit_key=f"inv_pref:{saved['name']}",
+                    instruction=f"物資「{saved['name']}」常用單位為「{saved['unit']}」、常存放於「{saved['location']}」",
+                    source="auto",
+                )
+            except Exception:
+                pass
+
+        if not updated and rejected_parts:
+            return [], self.sync_csv(), "庫存不足，無法領用：" + "；".join(rejected_parts)
+
+        attached_count = 0
+        photo_err = ""
+        if photo_paths:
+            # Copy each valid image ONCE and bind to all updated items (avoids N-way disk duplication & N CSV writes)
+            archived_once = self._archive_photo_files("inv_batch", list(photo_paths))
+            if not archived_once:
+                photo_err = "（照片檔案不存在、非有效圖片或超過 20 MB，未歸檔）"
+            else:
+                batch_note = f"隨對話入庫附圖：{text.strip()[:50]}"
+                for idx_u, saved_it in enumerate(updated):
+                    try:
+                        updated[idx_u] = self.db.attach_inventory_photos(
+                            int(saved_it["item_id"]),
+                            archived_once,
+                            note=batch_note,
+                        )
+                        attached_count = len(archived_once)
+                    except Exception as exc:
+                        photo_err = f"（照片歸檔失敗：{exc}）"
 
         csv_p = self.sync_csv()
-        self.db.log_task("物資清點庫存", f"對話更新 {len(updated)} 項物資", "完成", "；".join(summary_parts), str(csv_p))
-        return updated, csv_p, f"已自動處理 {len(updated)} 項並同步 CSV：" + "、".join(summary_parts)
+        photo_note = f"（已匯入 {attached_count} 張照片）" if attached_count > 0 else photo_err
+        rej_note = f"；以下因庫存不足略過：{'；'.join(rejected_parts)}" if rejected_parts else ""
+        self.db.log_task("物資清點庫存", f"對話更新 {len(updated)} 項物資", "完成", "；".join(summary_parts) + photo_note + rej_note, str(csv_p))
+        return updated, csv_p, f"已自動處理 {len(updated)} 項並同步 CSV{photo_note}：" + "、".join(summary_parts) + rej_note
 
     def load_sample_data(self) -> Path:
         samples = [

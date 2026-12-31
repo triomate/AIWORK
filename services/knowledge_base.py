@@ -362,10 +362,11 @@ class KnowledgeBaseService:
                     ]
                     if not valid_chunks:
                         continue
+                    role = str(d.get("access_role") or "public").strip().lower() or "public"
                     self.db.add_kb_document(
                         filename=fname,
                         source_path=f"{zp.resolve()}#{fname}",
-                        access_role="public",
+                        access_role=role,
                         chunks=valid_chunks,
                         is_demo=False,
                     )
@@ -386,7 +387,7 @@ class KnowledgeBaseService:
                     "warnings": [],
                 }
 
-            # Fallback: plain .zip of raw documents -> safely extract to temp dir and index_folder()
+            # Fallback: plain .zip of raw documents -> safely extract to temp dir and index with stable virtual source_path
             if replace_existing:
                 self.db.clear_kb()
             with tempfile.TemporaryDirectory(prefix="aiwork_kb_zip_") as td:
@@ -395,12 +396,29 @@ class KnowledgeBaseService:
                     dest = (td_path / info.filename).resolve()
                     dest.relative_to(td_path)
                 zf.extractall(td_path)
-                summary = self.index_folder(
-                    td_path,
-                    access_role="public",
+                supported, skipped = self.collect_supported_files(td_path)
+                if not supported:
+                    return {
+                        "indexed_docs": 0,
+                        "total_chunks": 0,
+                        "scanned_files": 0,
+                        "skipped_files": skipped,
+                        "mode": "raw_zip",
+                        "warnings": [f"壓縮檔中未找到支援的文件格式（已略過 {skipped} 個其他檔案）。"],
+                    }
+                override_map = {
+                    p.resolve(): f"{zp.resolve()}#{p.resolve().relative_to(td_path).as_posix()}"
+                    for p in supported
+                }
+                summary = self.index_files(
+                    [(p, "public") for p in supported],
+                    is_demo=False,
                     progress_cb=progress_cb,
                     cancel_check=cancel_check,
+                    source_path_override=override_map,
                 )
+                summary["scanned_files"] = len(supported)
+                summary["skipped_files"] = skipped
                 summary["mode"] = "raw_zip"
                 return summary
 
@@ -410,6 +428,7 @@ class KnowledgeBaseService:
         is_demo: bool = False,
         progress_cb: Optional[Callable[[int, int, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
+        source_path_override: Optional[Dict[Path, str]] = None,
     ) -> Dict[str, Any]:
         indexed_docs = 0
         total_chunks = 0
@@ -436,9 +455,15 @@ class KnowledgeBaseService:
                     for ch, vec in zip(chunks, vectors):
                         ch["embedding"] = vec
 
+            resolved_src = parsed.path.resolve()
+            effective_source = (
+                source_path_override.get(resolved_src, str(resolved_src))
+                if source_path_override
+                else str(resolved_src)
+            )
             self.db.add_kb_document(
                 filename=parsed.filename,
-                source_path=str(parsed.path.resolve()),
+                source_path=effective_source,
                 access_role=(role or "public").strip().lower(),
                 chunks=chunks,
                 is_demo=is_demo,
@@ -589,6 +614,193 @@ class KnowledgeBaseService:
         scored.sort(key=lambda x: x.score, reverse=True)
         return scored[:top_k], retrieval_mode
 
+    def _try_answer_catalog_count(
+        self, question: str, user_role: str
+    ) -> Optional[KnowledgeAnswer]:
+        """Only short-circuit for pure KB file-count/listing queries (never intercept content questions like prices/specs)."""
+        q = (question or "").strip()
+        if not re.search(r"(?:知識庫|記憶庫|檔案|文件)", q):
+            return None
+        if not re.search(r"(?:有多少|幾份|幾個|幾本|幾筆|一共|總共|有哪些|有甚麼|有什麼|列出|清單)", q):
+            return None
+        # If user asks about actual content (prices, specs, details, comparisons), let AI read the files!
+        if re.search(r"(?:價格|單價|多少錢|費用|報價多少|規格|參數|功能|條款|比較|差異|介紹|怎麼|如何|內容)", q):
+            return None
+        allowed = self.allowed_roles_for(user_role)
+        docs = [d for d in self.db.list_kb_documents() if d.get("access_role") in allowed]
+        if not docs:
+            return None
+
+        # Strip boilerplate question words to isolate optional filename filter (e.g. "型錄", "報價", "合約")
+        target = re.sub(
+            r"(?:請問|幫我查|幫我找|查詢|知識庫|記憶庫|系統|目前|裡面|裏面|之中|裡|裏|中|一共有|一共|總共有|總共|共有|有|多少|幾份|幾個|幾本|幾筆|幾種|幾款|哪幾|份|個|本|筆|種|款|哪些|甚麼|什麼|列出|清單|全部|所有|文件|檔案|資料|呢|嗎|[？?。，,！!\s])+",
+            "",
+            q,
+        ).strip()
+
+        if target:
+            matched = [d for d in docs if target.lower() in str(d.get("filename") or "").lower()]
+            # If a compound phrase like "裝置型錄" misses verbatim, try its 2-char sub-tokens (e.g. "型錄")
+            if not matched and len(target) >= 3:
+                sub_tokens = [target[i : i + 2] for i in range(0, len(target) - 1)]
+                matched = [
+                    d for d in docs
+                    if any(tok.lower() in str(d.get("filename") or "").lower() for tok in sub_tokens)
+                ]
+            if not matched:
+                return None  # Let normal chunk retrieval handle content-level questions
+            header = f"知識庫中共有 **{len(matched)} 份**符合「{target}」的文件："
+        else:
+            matched = docs
+            header = f"知識庫中目前共有 **{len(matched)} 份**文件："
+
+        lines = [header, ""]
+        cites: List[RetrievedChunk] = []
+        for idx, d in enumerate(matched, start=1):
+            fname = str(d.get("filename") or "")
+            cnt = int(d.get("chunk_count") or 0)
+            lines.append(f"{idx}. **{fname}**（{cnt} 個片段）")
+            cites.append(
+                RetrievedChunk(
+                    chunk_id=int(d["doc_id"]),
+                    filename=fname,
+                    chunk_index=0,
+                    page_or_section="文件目錄",
+                    access_role=str(d.get("access_role") or "public"),
+                    content=f"已索引文件：{fname}（共 {cnt} 個片段）",
+                    score=1.0,
+                )
+            )
+        return KnowledgeAnswer(
+            question=question,
+            user_role=user_role,
+            has_sufficient_evidence=True,
+            answer="\n".join(lines),
+            citations=cites,
+            candidate_files=[c.filename for c in cites[:5]],
+            retrieval_mode="文件目錄精準統計",
+        )
+
+    def _ai_retrieve_relevant_chunks(
+        self,
+        question: str,
+        user_role: str,
+        max_docs: int = 6,
+        max_chunks: int = 22,
+        max_hops: int = 2,
+        progress_cb: Optional[Callable[[int, int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+    ) -> tuple[List[RetrievedChunk], int]:
+        """AI-first 2-hop autonomous retrieval:
+        Hop 1: AI picks initial relevant docs from catalog.
+        Hop 2: After reading Hop 1 content, AI may autonomously pull follow-up docs (e.g. specs/brochures for items found in a pricelist).
+        Returns (chunks, hops_used).
+        """
+        if not self.llm.is_live:
+            return [], 0
+        allowed = self.allowed_roles_for(user_role)
+        docs = [d for d in self.db.list_kb_documents() if d.get("access_role") in allowed]
+        if not docs:
+            return [], 0
+
+        doc_map = {int(d["doc_id"]): d for d in docs}
+        catalog_lines: Dict[int, str] = {}
+        for d in docs[:60]:
+            did = int(d["doc_id"])
+            chunks = self.db.get_kb_chunks_for_doc(did)
+            preview = re.sub(r"\s+", " ", str(chunks[0].get("content") or "") if chunks else "")[:90]
+            catalog_lines[did] = f"[{did}] {d.get('filename', '')} — {preview}"
+
+        def _collect_doc_chunks(
+            raw_ids: list, seen_dids: set[int], per_doc_cap: int, remaining_budget: int
+        ) -> List[RetrievedChunk]:
+            out: List[RetrievedChunk] = []
+            for raw_id in raw_ids[:max_docs]:
+                try:
+                    did = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if did in seen_dids or did not in doc_map:
+                    continue
+                seen_dids.add(did)
+                d = doc_map[did]
+                for ch in self.db.get_kb_chunks_for_doc(did)[:per_doc_cap]:
+                    out.append(
+                        RetrievedChunk(
+                            chunk_id=int(ch["chunk_id"]),
+                            filename=str(d.get("filename") or ""),
+                            chunk_index=int(ch.get("chunk_index") or 0),
+                            page_or_section=str(ch.get("page_or_section") or "段落 1"),
+                            access_role=str(d.get("access_role") or "public"),
+                            content=str(ch.get("content") or ""),
+                            score=0.95,
+                        )
+                    )
+                    if len(out) >= remaining_budget:
+                        return out
+            return out
+
+        # ---- Hop 1: Initial AI document selection ----
+        sys_p1 = (
+            "你是企業知識庫的 AI 檢索路由員。請理解員工的真正意圖，從下方『文件目錄』中挑出最直接相關的文件編號 `doc_ids`（最多 6 個）。\n"
+            "例如問「公司產品與價格」時，應挑出產品報價明細、產品型錄或公司簡介，不要挑行政手冊或報銷規定。\n"
+            "若知識庫中完全沒有相關文件，請回傳空陣列 []。\n"
+            '只輸出 JSON：{"doc_ids": [1, 2]}'
+        )
+        usr_p1 = f"員工提問：{question}\n\n文件目錄：\n" + "\n".join(catalog_lines.values())
+        try:
+            data1 = self.llm.complete_json(sys_p1, usr_p1, max_retries=1)
+            ids1 = data1.get("doc_ids") if isinstance(data1, dict) else []
+            if not isinstance(ids1, list) or not ids1:
+                return [], 0
+        except Exception:
+            return [], 0
+
+        seen_dids: set[int] = set()
+        hop1_budget = max(8, max_chunks - 8)
+        per_doc_1 = max(2, hop1_budget // max(1, min(len(ids1), max_docs)))
+        picked = _collect_doc_chunks(ids1, seen_dids, per_doc_1, hop1_budget)
+        if not picked:
+            return [], 0
+
+        hops_used = 1
+        # ---- Hop 2: Autonomous follow-up lookup if unread docs may enrich Hop 1 findings ----
+        unread_lines = [line for did, line in catalog_lines.items() if did not in seen_dids]
+        if max_hops >= 2 and unread_lines and len(picked) < max_chunks:
+            if cancel_check and cancel_check():
+                raise InterruptedError("使用者已取消知識庫查詢")
+            if progress_cb:
+                progress_cb(1, 2, "AI 已讀完首輪文件，正在判斷是否需進一步追查關聯資料…")
+            hop1_digest = "\n".join(
+                f"- {c.filename} ({c.page_or_section}): {' '.join(c.content.split())[:180]}"
+                for c in picked[:8]
+            )
+            sys_p2 = (
+                "你是企業知識庫的 AI 深度追查員。你剛讀完第 1 輪檔案，請檢查內容中提到的商品、型號、專案或名詞：\n"
+                "如果下方『尚未讀取的文件』裡還有能補充細節的相關資料（例如看了價目表發現有某型號商品，進一步調閱該商品的型錄／規格書），"
+                "請回傳要追加調閱的 `more_doc_ids`（最多 5 個）；若第 1 輪資料已完整足夠回答問題，請回傳空陣列 []。\n"
+                '只輸出 JSON：{"more_doc_ids": [3, 4]}'
+            )
+            usr_p2 = (
+                f"員工提問：{question}\n\n"
+                f"【第 1 輪已讀摘要】\n{hop1_digest}\n\n"
+                f"【尚未讀取的文件目錄】\n" + "\n".join(unread_lines[:45])
+            )
+            try:
+                data2 = self.llm.complete_json(sys_p2, usr_p2, max_retries=1)
+                ids2 = data2.get("more_doc_ids") if isinstance(data2, dict) else []
+                if isinstance(ids2, list) and ids2:
+                    rem_budget = max_chunks - len(picked)
+                    per_doc_2 = max(1, rem_budget // max(1, min(len(ids2), 5)))
+                    extra = _collect_doc_chunks(ids2[:5], seen_dids, per_doc_2, rem_budget)
+                    if extra:
+                        picked.extend(extra)
+                        hops_used = 2
+            except Exception:
+                pass
+
+        return picked, hops_used
+
     def ask(
         self,
         question: str,
@@ -600,9 +812,27 @@ class KnowledgeBaseService:
         if cancel_check and cancel_check():
             raise InterruptedError("使用者已取消知識庫查詢")
         if progress_cb:
-            progress_cb(1, 2, "正在依權限過濾並檢索公司記憶庫…")
+            progress_cb(1, 2, "正在依權限過濾並以 AI 智慧檢索公司記憶庫…")
 
+        catalog_ans = self._try_answer_catalog_count(question, user_role)
+        if catalog_ans is not None:
+            return catalog_ans
+
+        ai_picked, ai_hops = self._ai_retrieve_relevant_chunks(
+            question,
+            user_role=user_role,
+            max_docs=6,
+            max_chunks=22,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
+        )
         hits, mode = self.retrieve(question, user_role=user_role, top_k=top_k)
+        if ai_picked:
+            mode = "AI 多輪深度追查（2 輪）" if ai_hops >= 2 else "AI 智能選檔搜尋"
+            seen_cids = {h.chunk_id for h in ai_picked}
+            merged = list(ai_picked) + [h for h in hits if h.chunk_id not in seen_cids]
+            hits = merged
+
         candidate_files = list(dict.fromkeys(h.filename for h in hits if h.score > 0))
 
         if not hits or hits[0].score < self.score_threshold:
@@ -629,22 +859,40 @@ class KnowledgeBaseService:
                 retrieval_mode=mode,
             )
 
-        relevant = [h for h in hits if h.score >= max(0.18, self.score_threshold * 0.7)][:top_k]
+        max_ctx = 22 if ai_picked else top_k
+        relevant = [h for h in hits if h.score >= max(0.18, self.score_threshold * 0.7)][:max_ctx]
         if progress_cb:
             progress_cb(2, 2, "正在彙整回答與來源引用…")
 
         if self.llm.is_live or self.llm._raw_caller is not None:
+            allowed = self.allowed_roles_for(user_role)
+            catalog_names = [
+                str(d.get("filename") or "")
+                for d in self.db.list_kb_documents()
+                if d.get("access_role") in allowed and d.get("filename")
+            ]
+            catalog_block = (
+                f"目前知識庫已索引文件清單（共 {len(catalog_names)} 份）："
+                + "、".join(catalog_names[:50])
+                if catalog_names
+                else ""
+            )
             context_blocks = "\n\n".join(
                 f"{h.citation_tag}\n{h.content}" for h in relevant
             )
             sys_prompt = (
-                "你是企業內部知識庫助手。你只能根據提供的『記憶庫片段』回答問題，嚴禁編造片段以外的數據或事實。"
-                "回答必須使用繁體中文，並在每個關鍵結論後附上引用標記，格式嚴格為 [來源：檔名 #片段]。"
-                "如果片段不足以回答問題，請明確回覆「目前記憶庫查無足夠資料」。"
+                "你是企業內部知識庫助手。你只能根據提供的『已索引文件清單』與『記憶庫片段』回答問題，嚴禁編造以外的數據或事實。"
+                "回答必須使用繁體中文，排版請用「### 項目／產品名稱」當小標題，下方用無序圓點「- 」列出重點說明（勿把標題和說明混成連續編號 1. 2. 3.），"
+                "並在每個關鍵結論後附上引用標記，格式嚴格為 [來源：檔名 #片段]。"
+                "如果片段與清單皆不足以回答問題，請明確回覆「目前記憶庫查無足夠資料」。"
             )
-            usr_prompt = f"員工提問：{question}\n\n記憶庫片段：\n{context_blocks}"
+            usr_prompt = (
+                f"員工提問：{question}\n\n"
+                + (f"{catalog_block}\n\n" if catalog_block else "")
+                + f"記憶庫片段：\n{context_blocks}"
+            )
             try:
-                answer_text = self.llm.complete_text(sys_prompt, usr_prompt, max_tokens=800)
+                answer_text = self.llm.complete_text(sys_prompt, usr_prompt, max_tokens=1100)
                 if "[來源：" not in answer_text and "查無足夠資料" not in answer_text:
                     cites = " ".join(h.citation_tag for h in relevant[:2])
                     answer_text = f"{answer_text}\n\n引用來源：{cites}"
@@ -653,23 +901,28 @@ class KnowledgeBaseService:
         else:
             answer_text = self._extractive_answer(relevant)
 
+        has_evidence = "查無足夠資料" not in answer_text
         return KnowledgeAnswer(
             question=question,
             user_role=user_role,
-            has_sufficient_evidence=True,
+            has_sufficient_evidence=has_evidence,
             answer=answer_text,
-            citations=relevant,
+            citations=relevant if has_evidence else [],
             candidate_files=candidate_files,
             retrieval_mode=mode,
         )
 
     @staticmethod
     def _extractive_answer(chunks: List[RetrievedChunk]) -> str:
-        lines = ["根據公司記憶庫檢索結果，整理重點如下："]
-        for ch in chunks[:3]:
-            snippet = re.sub(r"^#+\s*", "", ch.content, flags=re.MULTILINE)
-            snippet = re.sub(r"\s+", " ", snippet).strip()
-            if len(snippet) > 180:
-                snippet = snippet[:180] + "…"
-            lines.append(f"• {snippet} {ch.citation_tag}")
+        lines = ["根據公司記憶庫檢索結果，整理重點如下：", ""]
+        for idx, ch in enumerate(chunks[:3], start=1):
+            snippet = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", ch.content)
+            snippet = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", snippet)
+            snippet = re.sub(r"^#+\s*", "", snippet, flags=re.MULTILINE)
+            snippet = re.sub(r"[*`]+", "", snippet)
+            snippet = re.sub(r"\s*\|\s*", " · ", snippet)
+            snippet = re.sub(r"\s+", " ", snippet).strip(" ·")
+            if len(snippet) > 150:
+                snippet = snippet[:150].rstrip() + "…"
+            lines.append(f"{idx}. {snippet} **{ch.citation_tag}**")
         return "\n".join(lines)

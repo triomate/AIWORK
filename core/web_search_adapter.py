@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import email.utils
+import base64
 import html
 import json
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass
+import os
 from typing import Any, Callable, Dict, List, Optional
 
 from core.sanitize import is_safe_http_url
@@ -228,6 +232,90 @@ def unwrap_bing_redirect_url(raw_url: str) -> str:
     return clean
 
 
+def _matches_target_sites(url: str, target_sites: List[str]) -> bool:
+    """Return True if url's host matches any configured target site (or gov.mo portal when *.gov.mo is targeted)."""
+    if not target_sites:
+        return True
+    try:
+        host = (urllib.parse.urlsplit((url or "").strip()).hostname or "").lower().lstrip(".")
+    except Exception:
+        return False
+    if not host:
+        return False
+    has_gov_mo = False
+    for raw_s in target_sites:
+        s = raw_s.strip().lower().lstrip(".")
+        if not s:
+            continue
+        if "://" in s:
+            s = (urllib.parse.urlsplit(s).hostname or "").lower().lstrip(".")
+        if s.endswith(".gov.mo") or s == "gov.mo":
+            has_gov_mo = True
+        if host == s or host.endswith(f".{s}"):
+            return True
+    # Macau government news & tender notices are also mirrored on the official gov.mo portal
+    if has_gov_mo and (host == "gov.mo" or host == "www.gov.mo"):
+        return True
+    return False
+
+
+def _unwrap_ddg_url(href: str) -> str:
+    raw = html.unescape((href or "").strip())
+    if raw.startswith("//"):
+        raw = "https:" + raw
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        if "duckduckgo.com" in (parsed.hostname or "").lower():
+            qs = urllib.parse.parse_qs(parsed.query)
+            target = (qs.get("uddg") or [""])[0].strip()
+            if target and is_safe_http_url(target):
+                return target
+    except Exception:
+        pass
+    return raw if is_safe_http_url(raw) else ""
+
+
+def _is_google_wrapper_or_sorry(url: str) -> bool:
+    """True for Google News wrapper URLs or Google Sorry/Consent anti-bot interstitials."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        host = (parsed.hostname or "").lower()
+        path = (parsed.path or "").lower()
+    except Exception:
+        return False
+    if host in ("news.google.com", "consent.google.com"):
+        return True
+    if (host == "google.com" or host.endswith(".google.com")) and (
+        "/sorry" in path or "/rss/articles" in path or path.startswith("/articles/")
+    ):
+        return True
+    return False
+
+
+def _try_decode_gnews_url_offline(url: str) -> str:
+    """Decode legacy base64 Google News article tokens offline (zero HTTP calls to Google)."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        if (parsed.hostname or "").lower() != "news.google.com":
+            return url
+        parts = [p for p in parsed.path.split("/") if p]
+        if not parts:
+            return ""
+        token = parts[-1]
+        if not token.startswith(("CBM", "CAIi")):
+            return ""
+        padded = token + "=" * (-len(token) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        m = re.search(rb"https?://[^\x00-\x20\"'<>\\\x7f-\xff]+", raw)
+        if m:
+            cand = m.group(0).decode("ascii", errors="ignore").strip()
+            if is_safe_http_url(cand) and not _is_google_wrapper_or_sorry(cand):
+                return cand
+    except Exception:
+        pass
+    return ""
+
+
 class WebSearchAdapter:
     """Fetches public external web search results with Bing/Google failover, 429 cooldown, and TTL cache."""
 
@@ -235,16 +323,129 @@ class WebSearchAdapter:
     _GNEWS_COOLDOWN_SEC = 180.0
     _GNEWS_MIN_INTERVAL_SEC = 0.75
 
+    _SOFT_404_RE = re.compile(
+        r"<title[^>]*>[^<]{0,120}(?:404|not\s+found|找不到|不存在|錯誤頁面|error\s+page|page\s+cannot\s+be\s+found)",
+        re.IGNORECASE,
+    )
+
     def __init__(
         self,
         timeout_seconds: int = 12,
         custom_fetcher: Optional[Callable[[str, str, int], List[WebSearchItem]]] = None,
+        verify_urls: Optional[bool] = None,
     ) -> None:
         self.timeout_seconds = timeout_seconds
         self._custom_fetcher = custom_fetcher
+        # Default ON in real desktop usage; default OFF under pytest unless explicitly requested
+        self.verify_urls = (not bool(os.environ.get("PYTEST_CURRENT_TEST"))) if verify_urls is None else bool(verify_urls)
         self._cache: Dict[tuple, tuple[float, List[WebSearchItem], List[str]]] = {}
         self._gnews_cooldown_until: float = 0.0
         self._last_gnews_ts: float = 0.0
+
+    def verify_url_alive(self, url: str, timeout: float = 3.5) -> tuple[bool, str]:
+        """Verify a URL is reachable (filters 404/410/5xx, connection errors, soft-404, and Google Sorry/wrappers).
+
+        Returns (is_alive, final_url). Treats 401/403/429 WAF responses as alive so valid gov/media sites still open in browser.
+        """
+        raw = str(url or "").strip()
+        if not raw or not is_safe_http_url(raw):
+            return False, raw
+        # Never probe Google News wrappers or Google Sorry pages (avoids triggering Google anti-bot IP blocks)
+        if _is_google_wrapper_or_sorry(raw):
+            return False, raw
+        headers = {"User-Agent": _USER_AGENT, "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.7"}
+        parsed_u = urllib.parse.urlsplit(raw)
+        ascii_url = urllib.parse.urlunsplit((
+            parsed_u.scheme,
+            parsed_u.netloc,
+            urllib.parse.quote(parsed_u.path, safe="/:@!$&'()*+,;=-._~%"),
+            urllib.parse.quote(parsed_u.query, safe="=&/:@!$'()*+,;?-._~%"),
+            urllib.parse.quote(parsed_u.fragment, safe="-._~%"),
+        ))
+
+        def _probe(method: str) -> tuple[int, str, str]:
+            hdrs = dict(headers)
+            if method == "GET":
+                hdrs["Range"] = "bytes=0-4095"
+            req = urllib.request.Request(ascii_url, headers=hdrs, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                code = int(getattr(resp, "status", 200) or 200)
+                final_u = str(resp.geturl() or raw)
+                snippet = ""
+                if method == "GET":
+                    ctype = str(resp.headers.get("Content-Type") or "").lower()
+                    if "html" in ctype or not ctype:
+                        snippet = resp.read(4096).decode("utf-8", errors="ignore")
+                return code, final_u, snippet
+
+        try:
+            code, final_u, snippet = _probe("HEAD")
+            if code in (405, 501):
+                code, final_u, snippet = _probe("GET")
+        except urllib.error.HTTPError as exc:
+            if exc.code in (405, 501):
+                try:
+                    code, final_u, snippet = _probe("GET")
+                except urllib.error.HTTPError as exc2:
+                    if exc2.code in (401, 403, 429):
+                        return True, raw
+                    return False, raw
+                except Exception:
+                    return False, raw
+            elif exc.code in (401, 403, 429):
+                return True, raw
+            else:
+                return False, raw
+        except urllib.error.URLError as exc:
+            # Government portals (e.g. dsop.gov.mo) sometimes omit intermediate CA certs that Windows browsers fetch via AIA
+            if isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+                return True, raw
+            return False, raw
+        except Exception:
+            return False, raw
+
+        if code >= 400:
+            return False, raw
+        if _is_google_wrapper_or_sorry(final_u):
+            return False, raw
+        if snippet and (
+            self._SOFT_404_RE.search(snippet)
+            or "automated queries" in snippet.lower()
+            or "google.com/sorry" in snippet.lower()
+        ):
+            return False, raw
+        if not is_safe_http_url(final_u):
+            final_u = raw
+        return True, final_u
+
+    def filter_live_items(
+        self,
+        items: List[WebSearchItem],
+        max_workers: int = 8,
+    ) -> tuple[List[WebSearchItem], int]:
+        """Concurrently verify URLs and filter out broken/404/unreachable links while preserving order."""
+        if not items:
+            return [], 0
+        results: Dict[int, tuple[bool, str]] = {}
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(items))) as pool:
+            futs = {pool.submit(self.verify_url_alive, it.url): idx for idx, it in enumerate(items)}
+            for fut in as_completed(futs):
+                idx = futs[fut]
+                try:
+                    results[idx] = fut.result()
+                except Exception:
+                    results[idx] = (False, items[idx].url)
+
+        alive: List[WebSearchItem] = []
+        dropped = 0
+        for idx, it in enumerate(items):
+            ok, final_u = results.get(idx, (False, it.url))
+            if ok:
+                it.url = final_u
+                alive.append(it)
+            else:
+                dropped += 1
+        return alive, dropped
 
     def search(
         self,
@@ -284,19 +485,58 @@ class WebSearchAdapter:
             gov_sites = [
                 s for s in clean_sites
                 if "gov" in s.lower() and "gcs.gov.mo" not in s.lower()
-            ] or ["dsop.gov.mo", "iam.gov.mo", "dsscu.gov.mo", "bo.io.gov.mo"]
-            site_clause = " OR ".join(f"site:{s}" for s in gov_sites[:5])
-            tender_q = f"({site_clause}) ({or_query}) (招標 OR 標書 OR 詢價 OR 公開競投 OR 採購 OR 判給)"
-            t_items, t_warn = self._fetch_with_failover(
-                tender_q,
-                clean_kws,
-                limit=max(6, max_results // 2),
-                channel_label="公開標書",
-                prefer_bing_web=True,
-            )
-            items.extend(t_items)
-            if t_warn and not t_items:
-                warnings.append(f"公開標書來源連線異常（{t_warn}）")
+            ] or (clean_sites if clean_sites else ["dsop.gov.mo", "iam.gov.mo", "dsscu.gov.mo", "bo.io.gov.mo"])
+            t_items: List[WebSearchItem] = []
+            t_warns: List[str] = []
+            target_limit = max(8, max_results) if channel_filter == "公開標書" else max(6, max_results // 2)
+            per_site_limit = max(3, (target_limit + len(gov_sites) - 1) // max(1, len(gov_sites)) + 1)
+
+            # Query each specified site sequentially via DuckDuckGo HTML (stop early if DDG returns 202 rate-limit)
+            for idx_s, site in enumerate(gov_sites[:4]):
+                if idx_s > 0:
+                    time.sleep(0.25)
+                try:
+                    ddg_batch = self._fetch_duckduckgo_html(
+                        f"site:{site} {query}",
+                        clean_kws,
+                        limit=per_site_limit,
+                        channel_label="公開標書",
+                    )
+                    t_items.extend(ddg_batch)
+                except RuntimeError as exc:
+                    if "202" in str(exc):
+                        break
+                    t_warns.append(str(exc))
+                except Exception as exc:
+                    t_warns.append(str(exc))
+
+            # Supplement with Bing News RSS on gov.mo (returns fresh official gov.mo tender/engineering announcements)
+            if any(s.lower().endswith(".gov.mo") or s.lower() == "gov.mo" for s in gov_sites):
+                try:
+                    bn_items = self._fetch_bing_rss(
+                        f"site:gov.mo {query}",
+                        clean_kws,
+                        limit=max(6, target_limit // 2),
+                        channel_label="公開標書",
+                        web_mode=False,
+                    )
+                    t_items.extend(bn_items)
+                except Exception as exc:
+                    t_warns.append(str(exc))
+
+            # Strictly keep only results belonging to the user's configured target sites
+            t_items = [it for it in t_items if _matches_target_sites(it.url, gov_sites)]
+            # Deduplicate by URL while preserving order
+            seen_t: set[str] = set()
+            dedup_t: List[WebSearchItem] = []
+            for it in t_items:
+                u_low = it.url.strip().lower()
+                if u_low and u_low not in seen_t:
+                    seen_t.add(u_low)
+                    dedup_t.append(it)
+            items.extend(dedup_t[:target_limit])
+            if t_warns and not dedup_t:
+                warnings.append(f"公開標書來源連線異常（{t_warns[0]}）")
 
         # 2. Policy News & Daily Newspapers (gcs.gov.mo, macaodaily.com + general news)
         if channel_filter in ("全部", "新聞動態"):
@@ -304,32 +544,48 @@ class WebSearchAdapter:
                 s for s in clean_sites
                 if ("gov" not in s.lower()) or ("gcs.gov.mo" in s.lower())
             ]
-            news_q = (
-                f"({' OR '.join(f'site:{s}' for s in news_sites[:4])}) ({or_query})"
-                if news_sites
-                else or_query
-            )
-            n_items, n_warn = self._fetch_with_failover(
-                news_q,
-                clean_kws,
-                limit=max(8, max_results // 2) if news_sites else max_results,
-                channel_label="新聞動態",
-                prefer_bing_web=False,
-            )
-            items.extend(n_items)
-            # If site-restricted news returned too few results, also query broad news via Bing News RSS (no Google 429)
-            if news_sites and len(n_items) < max(4, max_results // 3):
-                broad_items, broad_warn = self._fetch_with_failover(
+            n_items: List[WebSearchItem] = []
+            n_warn = ""
+            if news_sites:
+                for ns in news_sites[:3]:
+                    try:
+                        n_items.extend(
+                            self._fetch_duckduckgo_html(
+                                f"site:{ns} {query}",
+                                clean_kws,
+                                limit=max(4, max_results // max(2, len(news_sites))),
+                                channel_label="新聞動態",
+                            )
+                        )
+                    except RuntimeError as exc:
+                        if "202" in str(exc):
+                            break
+                        n_warn = str(exc)
+                    except Exception as exc:
+                        n_warn = str(exc)
+                if len(n_items) < max(4, max_results // 3):
+                    news_q = f"({' OR '.join(f'site:{s}' for s in news_sites[:4])}) ({or_query})"
+                    fb_items, fb_warn = self._fetch_with_failover(
+                        news_q,
+                        clean_kws,
+                        limit=max(6, max_results // 2),
+                        channel_label="新聞動態",
+                        prefer_bing_web=False,
+                    )
+                    n_items.extend(fb_items)
+                    if fb_warn and not n_items:
+                        n_warn = fb_warn
+                n_items = [it for it in n_items if _matches_target_sites(it.url, news_sites)]
+            else:
+                n_items, n_warn = self._fetch_with_failover(
                     or_query,
                     clean_kws,
-                    limit=max(6, max_results // 2),
+                    limit=max_results,
                     channel_label="新聞動態",
                     prefer_bing_web=False,
                 )
-                items.extend(broad_items)
-                if not n_items and not broad_items and (broad_warn or n_warn):
-                    warnings.append(f"新聞來源連線異常（{broad_warn or n_warn}）")
-            elif not n_items and n_warn:
+            items.extend(n_items)
+            if not n_items and n_warn:
                 warnings.append(f"新聞來源連線異常（{n_warn}）")
 
         # 3. Industry videos: search YouTube directly first (direct watch?v= URLs, never Google News wrappers!)
@@ -378,8 +634,12 @@ class WebSearchAdapter:
 
         enriched = [enrich_search_item(it, clean_kws) for it in items]
         final_items = enriched[: max_results + 12]
+        if self.verify_urls and final_items:
+            final_items, dropped_cnt = self.filter_live_items(final_items)
+            if dropped_cnt > 0:
+                warnings.append(f"已自動核實並過濾 {dropped_cnt} 筆失效／報錯連結，確保清單網址皆可開啟")
         # Never cache partial-failure results that contain channel errors/429 warnings
-        if final_items and not warnings:
+        if final_items and not any("異常" in w or "429" in w for w in warnings):
             self._cache[cache_key] = (
                 time.monotonic(),
                 [WebSearchItem(**it.to_dict()) for it in final_items],
@@ -399,17 +659,20 @@ class WebSearchAdapter:
         collected: List[WebSearchItem] = []
         last_err = ""
 
-        # Step 1: Try Bing RSS first (provides direct original URLs & avoids Google News 429 rate-limits)
+        # Step 1: Try Bing RSS first (provides direct original URLs & avoids Google Sorry/429 blocks)
         try:
-            if prefer_bing_web:
-                b_items = self._fetch_bing_rss(query, keywords, limit=limit, channel_label=channel_label, web_mode=True)
-                if not b_items:
-                    b_items = self._fetch_bing_rss(query, keywords, limit=limit, channel_label=channel_label, web_mode=False)
-            else:
-                b_items = self._fetch_bing_rss(query, keywords, limit=limit, channel_label=channel_label, web_mode=False)
-                if not b_items:
-                    b_items = self._fetch_bing_rss(query, keywords, limit=limit, channel_label=channel_label, web_mode=True)
+            first_mode = bool(prefer_bing_web)
+            b_items = self._fetch_bing_rss(query, keywords, limit=limit, channel_label=channel_label, web_mode=first_mode)
             collected.extend(b_items)
+            if len(collected) < max(4, limit // 2):
+                b2_items = self._fetch_bing_rss(
+                    query, keywords, limit=limit, channel_label=channel_label, web_mode=(not first_mode)
+                )
+                seen_u = {x.url for x in collected}
+                for it in b2_items:
+                    if it.url and it.url not in seen_u:
+                        collected.append(it)
+                        seen_u.add(it.url)
         except Exception as exc:
             last_err = str(exc)
 
@@ -514,6 +777,65 @@ class WebSearchAdapter:
                     break
         return results[:limit]
 
+    def _fetch_duckduckgo_html(
+        self,
+        query: str,
+        keywords: List[str],
+        limit: int,
+        channel_label: str = "公開標書",
+    ) -> List[WebSearchItem]:
+        """Search via DuckDuckGo HTML endpoint (honors site: filters & yields direct publisher URLs)."""
+        url = f"https://html.duckduckgo.com/html/?q={urllib.parse.quote(query)}"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": _USER_AGENT,
+                "Accept-Language": "zh-TW,zh-HK;q=0.9,zh;q=0.8,en;q=0.7",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
+            if int(getattr(resp, "status", 200) or 200) == 202:
+                raise RuntimeError("DuckDuckGo HTTP 202 rate-limit")
+            raw_html = resp.read(300_000).decode("utf-8", errors="ignore")
+
+        link_matches = list(
+            re.finditer(
+                r'(?is)<a[^>]*class="[^"]*result__a[^"]*"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+                raw_html,
+            )
+        )
+        results: List[WebSearchItem] = []
+        for idx_m, m_link in enumerate(link_matches):
+            direct_url = _unwrap_ddg_url(m_link.group(1))
+            if not direct_url or _is_google_wrapper_or_sorry(direct_url):
+                continue
+            title = _strip_html(m_link.group(2))
+            if not title:
+                continue
+            seg_end = link_matches[idx_m + 1].start() if idx_m + 1 < len(link_matches) else m_link.end() + 2000
+            seg = raw_html[m_link.end() : seg_end]
+            m_snip = re.search(
+                r'(?is)class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div|span)>',
+                seg,
+            )
+            desc = _strip_html(m_snip.group(1)) if m_snip else ""
+            source_name = urllib.parse.urlsplit(direct_url).hostname or "官方網站"
+            matched = [k for k in keywords if k.lower() in f"{title} {desc}".lower()]
+            results.append(
+                WebSearchItem(
+                    title=title,
+                    source=source_name,
+                    published_date="",
+                    snippet=desc[:260],
+                    url=direct_url,
+                    channel=channel_label,
+                    matched_keyword="、".join(matched) if matched else (keywords[0] if keywords else ""),
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
     def _fetch_bing_rss(
         self,
         query: str,
@@ -591,6 +913,10 @@ class WebSearchAdapter:
                 parts = raw_title.rsplit(" - ", 1)
                 raw_title, source_name = parts[0].strip(), parts[1].strip()
             link = (node.findtext("link") or "").strip()
+            if _is_google_wrapper_or_sorry(link):
+                link = _try_decode_gnews_url_offline(link)
+            if not link or _is_google_wrapper_or_sorry(link):
+                continue
             pub = _parse_rss_date((node.findtext("pubDate") or "").strip())
             desc = _strip_html(node.findtext("description") or "")
             matched = [k for k in keywords if k.lower() in f"{raw_title} {desc}".lower()]

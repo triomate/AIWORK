@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -134,6 +135,21 @@ def _pick_best_windows_asset(assets: list[dict[str, Any]]) -> tuple[str, str, st
     return "", "", "", 0
 
 
+def _sanitize_ascii_header(val: str) -> str:
+    """Ensure HTTP header values are strictly ASCII so urllib never raises UnicodeEncodeError."""
+    return (val or "").encode("ascii", errors="ignore").decode("ascii").strip()
+
+
+def _quote_non_ascii_url(url: str) -> str:
+    """Percent-encode any non-ASCII characters in URL path/query so http.client never raises UnicodeEncodeError."""
+    from urllib.parse import quote, urlsplit, urlunsplit
+
+    parts = urlsplit(url)
+    path = quote(parts.path, safe="/:@!$&'()*+,;=-._~%")
+    query = quote(parts.query, safe="=&/:@!$'()*+,;?-._~%")
+    return urlunsplit((parts.scheme, parts.netloc, path, query, parts.fragment))
+
+
 def check_for_update(
     repo: str = DEFAULT_UPDATE_REPO,
     current_version: str = APP_VERSION,
@@ -150,20 +166,26 @@ def check_for_update(
     if not is_safe_http_url(endpoint):
         return False, "遠端更新網址協定無效。", None
 
-    clean_token = (token or "").strip()
+    clean_token = _sanitize_ascii_header(token)
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": f"AIWORK-Updater/{normalize_version_str(current_version)}",
+        "User-Agent": _sanitize_ascii_header(f"AIWORK-Updater/{normalize_version_str(current_version)}"),
     }
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
 
-    req = urllib.request.Request(endpoint, headers=headers, method="GET")
+    req = urllib.request.Request(_quote_non_ascii_url(endpoint), headers=headers, method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read(2 * 1024 * 1024).decode("utf-8", errors="replace")
         data = json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
+        if exc.code == 403 and not clean_token:
+            return (
+                False,
+                "GitHub 公開 API 連線次數暫時達上限（辦公室共用 IP 常見），請稍後再試或直接開啟 GitHub Releases 下載。",
+                None,
+            )
         if exc.code in (401, 403):
             return (
                 False,
@@ -224,56 +246,99 @@ def download_update_package(
     token: str = "",
 ) -> Path:
     """Stream-download the release archive (supports private GitHub Releases via API asset endpoint)."""
-    clean_token = (token or "").strip()
+    clean_token = _sanitize_ascii_header(token)
     # For private GitHub repos, browser_download_url returns 404; must use API asset URL + octet-stream
     target_url = (release.asset_api_url if (clean_token and release.asset_api_url) else release.asset_url).strip()
     if not target_url or not is_safe_http_url(target_url):
         raise ValueError("此版本未提供有效的更新壓縮檔下載連結。")
+    target_url = _quote_non_ascii_url(target_url)
 
     dest_dir.mkdir(parents=True, exist_ok=True)
     safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", release.asset_name or f"AIWORK_v{release.version}.zip")
     out_path = dest_dir / safe_name
+    # Clear any stale/corrupt file from a previous run so we never blindly Range-append to unknown bytes
+    out_path.unlink(missing_ok=True)
 
     headers = {
         "Accept": "application/octet-stream",
-        "User-Agent": f"AIWORK-Updater/{APP_VERSION}",
+        "User-Agent": _sanitize_ascii_header(f"AIWORK-Updater/{APP_VERSION}"),
     }
     if clean_token:
         headers["Authorization"] = f"Bearer {clean_token}"
 
-    req = urllib.request.Request(target_url, headers=headers, method="GET")
     opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect())
     total_expected = max(0, int(release.asset_size or 0))
-    downloaded = 0
-    try:
-        with opener.open(req, timeout=timeout) as resp:
-            cl = resp.headers.get("Content-Length")
-            if cl and cl.isdigit():
-                total_expected = int(cl)
-            with open(out_path, "wb") as fh:
-                while True:
-                    if is_cancelled and is_cancelled():
-                        raise InterruptedError("使用者已取消下載更新。")
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-                    if downloaded > _MAX_UPDATE_PACKAGE_BYTES:
-                        raise ValueError("更新檔案超過安全大小上限（1 GB）。")
-                    fh.write(chunk)
-                    if progress_cb:
-                        if total_expected > 0:
-                            pct = min(100, int(downloaded * 100 / total_expected))
-                            progress_cb(
-                                pct,
-                                100,
-                                f"正在下載更新 v{release.version}（{downloaded / (1024*1024):.1f} / {total_expected / (1024*1024):.1f} MB）…",
-                            )
-                        else:
-                            progress_cb(0, 0, f"正在下載更新 v{release.version}（{downloaded / (1024*1024):.1f} MB）…")
-    except Exception:
-        out_path.unlink(missing_ok=True)
-        raise
+    max_attempts = 3
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(1, max_attempts + 1):
+        downloaded = out_path.stat().st_size if out_path.exists() else 0
+        req_headers = dict(headers)
+        if downloaded > 0:
+            req_headers["Range"] = f"bytes={downloaded}-"
+        req = urllib.request.Request(target_url, headers=req_headers, method="GET")
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if downloaded > 0 and status == 206:
+                    mode = "ab"
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        total_expected = downloaded + int(cl)
+                else:
+                    downloaded = 0
+                    mode = "wb"
+                    cl = resp.headers.get("Content-Length")
+                    if cl and cl.isdigit():
+                        total_expected = int(cl)
+                with open(out_path, mode) as fh:
+                    while True:
+                        if is_cancelled and is_cancelled():
+                            raise InterruptedError("使用者已取消下載更新。")
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        downloaded += len(chunk)
+                        if downloaded > _MAX_UPDATE_PACKAGE_BYTES:
+                            raise ValueError("更新檔案超過安全大小上限（1 GB）。")
+                        fh.write(chunk)
+                        if progress_cb:
+                            if total_expected > 0:
+                                pct = min(100, int(downloaded * 100 / total_expected))
+                                progress_cb(
+                                    pct,
+                                    100,
+                                    f"正在下載更新 v{release.version}（{downloaded / (1024*1024):.1f} / {total_expected / (1024*1024):.1f} MB）…",
+                                )
+                            else:
+                                progress_cb(0, 0, f"正在下載更新 v{release.version}（{downloaded / (1024*1024):.1f} MB）…")
+            if total_expected > 0 and downloaded < total_expected:
+                raise IOError(f"下載提前中斷（僅收到 {downloaded} / {total_expected} 位元組）")
+            last_exc = None
+            break
+        except (InterruptedError, ValueError):
+            out_path.unlink(missing_ok=True)
+            raise
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code == 416:
+                out_path.unlink(missing_ok=True)
+            if attempt < max_attempts:
+                if progress_cb:
+                    progress_cb(0, 0, f"網路暫時中斷，正在進行第 {attempt + 1}/{max_attempts} 次重試…")
+                time.sleep(1.2 * attempt)
+                continue
+            out_path.unlink(missing_ok=True)
+            raise last_exc
+        except Exception as exc:
+            last_exc = exc
+            if attempt < max_attempts:
+                if progress_cb:
+                    progress_cb(0, 0, f"網路暫時中斷，正在進行第 {attempt + 1}/{max_attempts} 次續傳重試…")
+                time.sleep(1.2 * attempt)
+                continue
+            out_path.unlink(missing_ok=True)
+            raise last_exc
 
     if not out_path.exists() or out_path.stat().st_size == 0:
         out_path.unlink(missing_ok=True)

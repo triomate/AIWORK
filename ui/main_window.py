@@ -19,10 +19,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressBar,
     QPushButton,
     QStackedWidget,
+    QSystemTrayIcon,
     QVBoxLayout,
     QWidget,
 )
@@ -41,6 +43,7 @@ from core.updater import (
 )
 from core.version import APP_EXECUTABLE_NAME, APP_VERSION
 from core.video_adapter import VideoAdapter
+from services.ai_search_service import AISearchService
 from services.cctv_wall import CCTVWallService
 from services.doc_organizer import DocOrganizerService
 from services.field_dispatch import FieldDispatchService
@@ -52,8 +55,9 @@ from services.knowledge_base import KnowledgeBaseService
 from services.quote_generator import QuoteGeneratorService
 from services.video_studio import VideoStudioService
 from services.workspace_memory import WorkspaceMemoryService
-from ui.icons import make_icon
+from ui.icons import load_brand_logo_pixmap, make_icon
 from ui.theme import DEFAULT_FONT_PT, FONT_STEPS_PT, apply_app_theme
+from ui.views.ai_search_view import AISearchView
 from ui.views.base_view import BaseModuleView, wait_for_retired_workers
 from ui.views.cctv_wall_view import CCTVWallView
 from ui.views.doc_organizer_view import DocOrganizerView
@@ -67,6 +71,7 @@ from ui.views.knowledge_base_view import KnowledgeBaseView
 from ui.views.quote_generator_view import QuoteGeneratorView
 from ui.views.task_log_view import TaskLogView
 from ui.views.video_studio_view import VideoStudioView
+from ui.widgets.quick_setup_dialog import QuickSetupDialog
 from ui.widgets.settings_dialog import SettingsDialog, wait_for_orphan_probe_workers
 from ui.workers import TaskWorker
 
@@ -95,8 +100,11 @@ class MainWindow(QMainWindow):
         self._update_check_worker: Optional[TaskWorker] = None
         self._update_download_worker: Optional[TaskWorker] = None
         self._available_release: Optional[ReleaseInfo] = None
+        self._tray_icon: Optional[QSystemTrayIcon] = None
+        self._force_quit: bool = False
+        self._tray_hint_shown: bool = False
 
-        self.setWindowTitle("企業 AI 辦公工作台 — AI Workbench Studio")
+        self.setWindowTitle("中小企 AI 工作台 — 三三德久 TRIO TECH.AI")
         self.setWindowIcon(make_icon("brand", size=28))
         self.resize(1380, 840)
         self.setMinimumSize(1024, 680)
@@ -105,6 +113,7 @@ class MainWindow(QMainWindow):
         self._init_central_layout()
         self._init_menubar()
         self._init_statusbar()
+        self._init_system_tray()
         self._apply_theme_now()
         self.apply_industry_profile()
         self._refresh_mode_status()
@@ -135,6 +144,8 @@ class MainWindow(QMainWindow):
         self.cctv_service = CCTVWallService(self.db, self.config)
         self.inventory_service = InventoryService(self.db, self.llm)
         self.memory_service = WorkspaceMemoryService(self.db, self.llm, self.config)
+        self.ai_search_service = AISearchService(self.db, self.llm, self.config)
+        self.llm.set_habit_context_provider(self.memory_service.build_habit_prompt_block)
 
         self.home_view = HomeView(db=self.db, memory_service=self.memory_service)
         self.doc_view = DocOrganizerView(self.doc_service)
@@ -150,8 +161,9 @@ class MainWindow(QMainWindow):
         self.dispatch_view = FieldDispatchView(self.dispatch_service)
         self.cctv_view = CCTVWallView(self.cctv_service)
         self.inventory_view = InventoryView(self.inventory_service)
+        self.ai_search_view = AISearchView(self.ai_search_service)
 
-        # Ordered stack entries (indexed 0..11; keep 0..7 unchanged for backward compatibility)
+        # Ordered stack entries (indexed 0..12; keep 0..7 unchanged for backward compatibility)
         self.module_entries: list[tuple[str, BaseModuleView]] = [
             ("工作台總覽", self.home_view),       # 0
             ("報價方案", self.quote_view),        # 1
@@ -165,9 +177,10 @@ class MainWindow(QMainWindow):
             ("外勤派班打卡", self.dispatch_view),  # 9
             ("監控電視牆", self.cctv_view),       # 10
             ("物資清點庫存", self.inventory_view), # 11
+            ("AI 萬能搜尋", self.ai_search_view),  # 12
         ]
         self._module_keys: list[str] = [
-            "home", "quote", "report", "video", "image", "doc", "kb", "log", "hr", "dispatch", "cctv", "inventory",
+            "home", "quote", "report", "video", "image", "doc", "kb", "log", "hr", "dispatch", "cctv", "inventory", "ai_search",
         ]
         self._module_headers: list[tuple[str, str]] = [
             ("工作台總覽", "今日待辦提醒、全站數據自動學習與常用作業入口"),
@@ -182,9 +195,10 @@ class MainWindow(QMainWindow):
             ("外勤派班與照片打卡", "清潔／外勤排班、員工手機掃碼拍照打卡與主管驗收"),
             ("本地網路監控電視牆", "自動搜尋區網內所有監控鏡頭，並依螢幕數量自動全屏或 1分2／1分4／1分9 分配"),
             ("清潔物資清點與庫存", "用對話框輸入進貨／領用／盤點，自動入庫並即時同步 CSV"),
+            ("AI 萬能搜尋", "一個搜尋框同時找本機電腦文件、系統業務資料與外網公開資訊"),
         ]
         self._sidebar_icon_names = [
-            "home", "quote", "radar", "video", "blueprint", "folder", "book", "history", "users", "map_pin", "video", "folder",
+            "home", "quote", "radar", "video", "blueprint", "folder", "book", "history", "users", "map_pin", "video", "folder", "radar",
         ]
         self._sidebar_tooltips = [
             "總覽首頁：今日提醒、全站數據自我學習與快速入口",
@@ -199,10 +213,11 @@ class MainWindow(QMainWindow):
             "外勤派班打卡：清潔／外勤排班、員工手機拍照打卡與主管驗收",
             "監控電視牆：自動搜尋同網段監控鏡頭並自動分配到所有螢幕（1分1 / 1分2 / 1分4 / 1分9）",
             "物資清點庫存：用對話框入庫／領用／盤點清潔物資並即時產生 CSV",
+            "AI 萬能搜尋：同時搜尋本機電腦文件（Word/Excel/PDF）、系統資料與外網公開資訊",
         ]
         # Grouped sidebar structure: (section_label_or_None, list of stack_indices or "settings")
         self._sidebar_groups: list[tuple[str | None, list[int | str]]] = [
-            (None, [0]),
+            (None, [0, 12]),
             ("客戶商機", [1, 2, 3]),
             ("現場與外勤", [9, 11, 10, 4]),
             ("行政與人事", [8, 5, 6]),
@@ -232,22 +247,21 @@ class MainWindow(QMainWindow):
         sb_lay.setContentsMargins(0, 12, 0, 10)
         sb_lay.setSpacing(6)
 
-        brand_row = QHBoxLayout()
-        brand_row.setContentsMargins(14, 2, 12, 10)
-        brand_row.setSpacing(10)
-        self.brand_icon_lbl = QLabel()
-        self.brand_icon_lbl.setPixmap(make_icon("brand", size=30).pixmap(30, 30))
-        brand_row.addWidget(self.brand_icon_lbl)
-        brand_txt = QVBoxLayout()
-        brand_txt.setSpacing(1)
-        b_title = QLabel("企業 AI 工作台")
-        b_title.setObjectName("BrandTitle")
-        b_sub = QLabel(f"AUTOMATION STUDIO · v{APP_VERSION}")
+        brand_col = QVBoxLayout()
+        brand_col.setContentsMargins(16, 8, 16, 10)
+        brand_col.setSpacing(6)
+        self.brand_logo_lbl = QLabel()
+        self.brand_logo_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_col.addWidget(self.brand_logo_lbl)
+        b_sub = QLabel(f"中小企 AI 工作台 · v{APP_VERSION}")
         b_sub.setObjectName("BrandSub")
-        brand_txt.addWidget(b_title)
-        brand_txt.addWidget(b_sub)
-        brand_row.addLayout(brand_txt, 1)
-        sb_lay.addLayout(brand_row)
+        b_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand_col.addWidget(b_sub)
+        brand_div = QFrame()
+        brand_div.setFrameShape(QFrame.Shape.HLine)
+        brand_div.setStyleSheet("color: rgba(101, 163, 13, 0.25); max-height: 1px;")
+        brand_col.addWidget(brand_div)
+        sb_lay.addLayout(brand_col)
 
         self.sidebar = QListWidget()
         self.sidebar.setObjectName("SidebarRail")
@@ -280,6 +294,7 @@ class MainWindow(QMainWindow):
 
         self.sidebar.currentRowChanged.connect(self._on_sidebar_changed)
         self.home_view.navigate_to.connect(self.navigate_to_module)
+        self.home_view.open_quick_setup.connect(self.open_quick_setup_wizard)
         sb_lay.addWidget(self.sidebar, 1)
 
         # ---- Quick Industry Template Switcher at bottom of Sidebar ----
@@ -336,10 +351,23 @@ class MainWindow(QMainWindow):
         # Keep backward-compatible attribute name used by existing checks
         self.act_tb_stop = self.btn_tb_stop
 
+        self.btn_tb_buy_token = QPushButton("購買 Token")
+        self.btn_tb_buy_token.setProperty("ghost", True)
+        self.btn_tb_buy_token.setToolTip("開啟 https://router.gpufree.cn/ 購買與管理公司 AI Token 額度")
+        self.btn_tb_buy_token.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl("https://router.gpufree.cn/"))
+        )
+
         self.btn_tb_folder = QPushButton("輸出資料夾")
         self.btn_tb_folder.setProperty("ghost", True)
         self.btn_tb_folder.setToolTip("打開檔案總管檢視所有匯出成品")
         self.btn_tb_folder.clicked.connect(self._open_exports_folder)
+
+        self.btn_tb_quick_setup = QPushButton("快速設定")
+        self.btn_tb_quick_setup.setProperty("teal", True)
+        self.btn_tb_quick_setup.setToolTip("30 秒選擇公司類型並設定 AI 金鑰（自動隱藏不需要的功能）")
+        self.btn_tb_quick_setup.clicked.connect(self.open_quick_setup_wizard)
+        self.btn_tb_quick_setup.setVisible(not bool((self.config.llm_api_key or "").strip()))
 
         self.btn_tb_settings = QPushButton("系統設定")
         self.btn_tb_settings.setProperty("ghost", True)
@@ -349,6 +377,8 @@ class MainWindow(QMainWindow):
         for b in (
             self.btn_tb_update,
             self.btn_tb_stop,
+            self.btn_tb_quick_setup,
+            self.btn_tb_buy_token,
             self.btn_tb_folder,
             self.btn_tb_settings,
         ):
@@ -446,7 +476,7 @@ class MainWindow(QMainWindow):
         self.act_check_update.triggered.connect(lambda: self.check_for_updates(silent=False))
         m_help.addAction(self.act_check_update)
         m_help.addSeparator()
-        act_about = QAction("關於企業 AI 辦公工作台", self)
+        act_about = QAction("關於中小企 AI 工作台", self)
         act_about.triggered.connect(self._show_about)
         m_help.addAction(act_about)
 
@@ -550,6 +580,14 @@ class MainWindow(QMainWindow):
         self._refresh_mode_status()
 
     def _on_send_materials_to_video_studio(self, records: list, keywords: list) -> None:
+        video_item = self.sidebar.item(3)
+        if video_item is None or video_item.isHidden():
+            QMessageBox.information(
+                self,
+                "腳本剪輯模組尚未啟用",
+                "目前行業功能模版已隱藏「腳本剪輯」模組。請先於左下角切換行業模版，或在「系統設定」勾選啟用「腳本剪輯」後再使用一鍵轉 AI 短片。",
+            )
+            return
         self.navigate_to_module(3)
         self.video_view.start_web_material_pipeline(records, keywords)
 
@@ -593,7 +631,82 @@ class MainWindow(QMainWindow):
                 w.request_cancel()
             self._set_task_status(f"正在停止 {len(running)} 項背景任務…")
 
+    def _init_system_tray(self) -> None:
+        """Create Windows system tray icon so daily tender schedule & mobile sync keep running in background."""
+        if os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen":
+            return
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        tray = QSystemTrayIcon(make_icon("brand", size=32), self)
+        tray.setToolTip("三三德久 中小企 AI 工作台（背景運作中）")
+        menu = QMenu(self)
+        act_show = QAction("開啟 AIWORK 主視窗", self)
+        act_show.triggered.connect(self.show_from_tray)
+        act_tender = QAction("前往標書情報雷達", self)
+        act_tender.triggered.connect(lambda: (self.show_from_tray(), self.navigate_to_module(2)))
+        act_dispatch = QAction("前往外勤派班打卡", self)
+        act_dispatch.triggered.connect(lambda: (self.show_from_tray(), self.navigate_to_module(9)))
+        act_quit = QAction("完全結束程式", self)
+        act_quit.triggered.connect(self.quit_application)
+        menu.addAction(act_show)
+        menu.addSeparator()
+        menu.addAction(act_tender)
+        menu.addAction(act_dispatch)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+        tray.setContextMenu(menu)
+        tray.activated.connect(self._on_tray_activated)
+        tray.show()
+        self._tray_icon = tray
+
+    def has_system_tray(self) -> bool:
+        return self._tray_icon is not None and self._tray_icon.isVisible()
+
+    def show_from_tray(self) -> None:
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def show_tray_notification(self, title: str, message: str) -> None:
+        if self._tray_icon is not None and self._tray_icon.isVisible():
+            try:
+                self._tray_icon.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information, 5000)
+            except Exception:
+                pass
+
+    def _on_tray_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
+        if reason in (
+            QSystemTrayIcon.ActivationReason.Trigger,
+            QSystemTrayIcon.ActivationReason.DoubleClick,
+        ):
+            self.show_from_tray()
+
+    def quit_application(self) -> None:
+        """Fully exit the application (including tray icon and background timers)."""
+        self._force_quit = True
+        if self._tray_icon is not None:
+            self._tray_icon.hide()
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
     def closeEvent(self, event) -> None:
+        if (
+            not self._force_quit
+            and self.config.minimize_to_tray
+            and self.has_system_tray()
+            and os.environ.get("QT_QPA_PLATFORM", "").lower() != "offscreen"
+        ):
+            event.ignore()
+            self.hide()
+            if not self._tray_hint_shown:
+                self._tray_hint_shown = True
+                self.show_tray_notification(
+                    "AIWORK 已縮小至右下角背景運作",
+                    "每日標書定時巡查與手機打卡將持續運行；右鍵點圖示可「完全結束程式」。",
+                )
+            return
         for w in list(self._active_workers):
             if w.isRunning():
                 w.request_cancel()
@@ -620,6 +733,36 @@ class MainWindow(QMainWindow):
     def _open_exports_folder(self) -> None:
         self.current_view().open_output_folder(get_exports_dir())
 
+    def open_quick_setup_wizard(self) -> None:
+        dlg = QuickSetupDialog(self.config, parent=self)
+        if dlg.exec():
+            self.config = dlg.apply_to_config()
+            self.config.save_to_env()
+            self.llm = LLMAdapter(self.config)
+            self.llm.set_habit_context_provider(self.memory_service.build_habit_prompt_block)
+            for svc in (
+                self.doc_service,
+                self.kb_service,
+                self.report_service,
+                self.quote_service,
+                self.image_service,
+                self.video_service,
+                self.hr_service,
+                self.inventory_service,
+                self.memory_service,
+                self.ai_search_service,
+            ):
+                svc.llm = self.llm
+            self.apply_industry_profile()
+            self.embedding._client = None
+            for _, view in self.module_entries:
+                view.on_config_changed()
+            if hasattr(self, "btn_tb_quick_setup"):
+                self.btn_tb_quick_setup.setVisible(not bool((self.config.llm_api_key or "").strip()))
+            self._refresh_mode_status()
+            self.home_view.on_refresh()
+            self._set_task_status("快速設定已完成！已套用貴司行業模版並加密保存設定。")
+
     def open_settings_dialog(self) -> None:
         prev_repo = self.config.update_repo
         prev_token = self.config.update_github_token
@@ -630,6 +773,8 @@ class MainWindow(QMainWindow):
             self.embedding._client = None
             self.report_view.online_check.setChecked(self.config.enable_web_search)
             self.apply_industry_profile()
+            if hasattr(self, "btn_tb_quick_setup"):
+                self.btn_tb_quick_setup.setVisible(not bool((self.config.llm_api_key or "").strip()))
             for _, view in self.module_entries:
                 view.on_config_changed()
             self._refresh_mode_status()
@@ -726,6 +871,13 @@ class MainWindow(QMainWindow):
         app = QApplication.instance()
         if isinstance(app, QApplication):
             apply_app_theme(app, dark=self._dark_mode, font_pt=self._font_pt)
+        if hasattr(self, "brand_logo_lbl"):
+            pm = load_brand_logo_pixmap(dark=self._dark_mode, max_width=176)
+            if pm is not None:
+                pm.setDevicePixelRatio(2.0)
+                self.brand_logo_lbl.setPixmap(pm)
+            else:
+                self.brand_logo_lbl.setText("三三德久 TRIO TECH.AI")
         scale = max(1.0, self._font_pt / 11.0)
         self.sidebar_frame.setFixedWidth(int(214 * scale))
         for i in range(self.sidebar.count()):
@@ -836,6 +988,11 @@ class MainWindow(QMainWindow):
                 "點擊「Yes」將自動於背景下載並無縫覆蓋更新（自動保留您的 .env 設定與 data/ 資料），"
                 "完成後自動重新啟動程式。"
             )
+        elif is_frozen and sys.platform == "win32" and not release.has_zip_package:
+            detail_lines.append(
+                "新版 Windows 更新包可能仍在雲端打包上傳中（約 2～3 分鐘），"
+                "建議稍後重試「檢查更新」即可一鍵自動更新；或點擊「Yes」前往 GitHub 頁面查看。"
+            )
         else:
             detail_lines.append(
                 "點擊「Yes」將開啟 GitHub 發佈頁面下載最新版安裝包。"
@@ -887,6 +1044,12 @@ class MainWindow(QMainWindow):
     def _on_update_package_ready(self, paths: tuple[Path, Path]) -> None:
         staging_root, payload_dir = paths
         exe_name = Path(sys.executable).name if getattr(sys, "frozen", False) else APP_EXECUTABLE_NAME
+        # Prompt user BEFORE spawning the updater script so its exit-wait timer only starts after confirmation
+        QMessageBox.information(
+            self,
+            "更新準備就緒",
+            "新版程式已下載完成！點擊「確定」後系統將自動關閉並完成背景更新與重新啟動。",
+        )
         try:
             launch_hidden_windows_updater(
                 source_payload_dir=payload_dir,
@@ -897,15 +1060,7 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self._on_update_download_failed(f"啟動自動更新程序失敗：{exc}")
             return
-
-        QMessageBox.information(
-            self,
-            "更新準備就緒",
-            "新版程式已下載完成！點擊「確定」後系統將自動關閉並完成背景更新與重新啟動。",
-        )
-        app = QApplication.instance()
-        if app is not None:
-            app.quit()
+        self.quit_application()
 
     def _on_update_download_failed(self, err: str) -> None:
         rel = self._available_release
@@ -913,11 +1068,19 @@ class MainWindow(QMainWindow):
         if rel:
             self.btn_tb_update.setText(f"發現新版本 v{rel.version}（更新）")
         self._set_task_status(f"下載更新失敗：{err}")
-        QMessageBox.warning(
-            self,
-            "下載更新失敗",
-            f"自動下載更新失敗：{err}\n\n您可稍後再試，或至 GitHub 發佈頁面手動下載最新版本。",
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("下載更新失敗")
+        box.setText(
+            f"自動下載更新失敗：{err}\n\n"
+            "若為網路不穩或公司防火牆限制，可點「開啟瀏覽器手動下載」直接從 GitHub 下載最新版本。"
         )
+        btn_open = box.addButton("開啟瀏覽器手動下載", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("關閉", QMessageBox.ButtonRole.AcceptRole)
+        box.exec()
+        if box.clickedButton() is btn_open:
+            url = rel.html_url if (rel and rel.html_url) else f"https://github.com/{self.config.update_repo}/releases"
+            QDesktopServices.openUrl(QUrl(url))
 
     def _on_update_download_cancelled(self) -> None:
         rel = self._available_release
@@ -929,7 +1092,7 @@ class MainWindow(QMainWindow):
     def _show_about(self) -> None:
         QMessageBox.information(
             self,
-            f"30 秒上手指南 — 企業 AI 辦公工作台 (v{APP_VERSION})",
+            f"30 秒上手指南 — 中小企 AI 工作台 (v{APP_VERSION})",
             f"版本：v{APP_VERSION}（遠端更新倉庫：{self.config.update_repo}）\n\n"
             "歡迎使用！無需懂 AI 指令即可完成企業自動化日常任務：\n\n"
             "【核心業務模組】\n"

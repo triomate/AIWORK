@@ -274,7 +274,10 @@ class _CameraTile(QFrame):
 
         self.lbl_video = QLabel("正在連線畫面…")
         self.lbl_video.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_video.setMinimumSize(120, 80)
         self.lbl_video.setStyleSheet("color: #94A3B8; font-size: 9pt; background: #060B16; border: none;")
+        from PySide6.QtWidgets import QSizePolicy
+        self.lbl_video.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         lay.addWidget(self.lbl_video, 1)
 
     def update_frame(self, img: QImage) -> None:
@@ -470,7 +473,7 @@ class CCTVWallView(BaseModuleView):
         self.btn_close_walls = QPushButton("關閉外接螢幕牆")
         self.btn_close_walls.setProperty("danger", True)
         self.btn_close_walls.setVisible(False)
-        self.btn_close_walls.clicked.connect(self.close_external_walls)
+        self.btn_close_walls.clicked.connect(lambda _checked=False: self.close_external_walls(resume_embedded=True))
         bar.addWidget(self.btn_close_walls)
 
         self.split_combo = QComboBox()
@@ -617,6 +620,11 @@ class CCTVWallView(BaseModuleView):
         shown = self._cameras[:max_cells]
         is_offscreen = os.environ.get("QT_QPA_PLATFORM", "").lower() == "offscreen"
 
+        for r_i in range(rows):
+            self.wall_grid.setRowStretch(r_i, 1)
+        for c_i in range(cols):
+            self.wall_grid.setColumnStretch(c_i, 1)
+
         for idx, cam in enumerate(shown):
             r = idx // cols
             c = idx % cols
@@ -690,8 +698,14 @@ class CCTVWallView(BaseModuleView):
             self.btn_scan.setText("自動搜尋區網鏡頭")
             show_friendly_error(self, "搜尋鏡頭失敗", msg)
 
+        def _cancelled() -> None:
+            self.btn_scan.setEnabled(True)
+            self.btn_scan.setText("自動搜尋區網鏡頭")
+            self.status_message.emit("已取消搜尋區網鏡頭。")
+
         worker.finished_ok.connect(_done)
         worker.failed.connect(_err)
+        worker.cancelled.connect(_cancelled)
         worker.start()
 
     def _on_allocate_screens(self) -> None:

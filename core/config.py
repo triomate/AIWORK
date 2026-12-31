@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import os
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -27,6 +29,7 @@ SECRET_ENV_KEYS = (
 )
 
 ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
+    ("ai_search", "AI 萬能搜尋"),
     ("quote", "報價方案"),
     ("report", "標書情報"),
     ("video", "腳本剪輯"),
@@ -43,27 +46,27 @@ ALL_TOGGLEABLE_MODULES: list[tuple[str, str]] = [
 INDUSTRY_PROFILES: dict[str, tuple[str, list[str]]] = {
     "full": (
         "全功能標準版（顯示全部模組）",
-        ["quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
+        ["ai_search", "quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
     ),
     "engineering": (
         "工程／機電公司模版（招標＋報價＋巡查＋監控＋人事）",
-        ["quote", "report", "image", "cctv", "hr", "doc", "kb", "log"],
+        ["ai_search", "quote", "report", "image", "cctv", "hr", "doc", "kb", "log"],
     ),
     "cleaning": (
         "清潔／外判服務公司模版（派班打卡＋物資清點＋報價＋人事）",
-        ["dispatch", "inventory", "quote", "hr", "doc", "kb", "log"],
+        ["ai_search", "dispatch", "inventory", "quote", "hr", "doc", "kb", "log"],
     ),
     "property": (
         "物業設施管理模版（派班打卡＋物資清點＋監控電視牆＋巡查＋報價＋人事）",
-        ["dispatch", "inventory", "cctv", "image", "quote", "hr", "doc", "kb", "log"],
+        ["ai_search", "dispatch", "inventory", "cctv", "image", "quote", "hr", "doc", "kb", "log"],
     ),
     "general": (
         "一般商務行政模版（報價＋人事＋文檔＋知識庫）",
-        ["quote", "hr", "doc", "kb", "log"],
+        ["ai_search", "quote", "hr", "doc", "kb", "log"],
     ),
     "custom": (
         "自訂啟用模組（手動勾選）",
-        ["quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
+        ["ai_search", "quote", "report", "video", "image", "dispatch", "inventory", "cctv", "hr", "doc", "kb", "log"],
     ),
 }
 
@@ -98,6 +101,7 @@ class AppConfig:
     industry_profile: str = "full"
     enabled_modules: str = ""  # comma-separated module keys for custom profile
     company_bind_code: str = "AIWORK88"  # short code for employee mobile MQTT binding
+    company_instance_id: str = ""  # unique owner ID preventing duplicate bind codes across companies
     mqtt_broker_host: str = ""  # e.g. s6c2e6c2.aka.ap-southeast-1.emqxsl.com
     mqtt_broker_port: int = 8883
     mqtt_ws_port: int = 8084
@@ -107,11 +111,21 @@ class AppConfig:
     last_active_at: str = ""    # ISO timestamp for sliding-session inactivity check
     cctv_default_user: str = ""
     cctv_default_password: str = ""  # DPAPI encrypted in .env
+    minimize_to_tray: bool = True
+    auto_start_on_boot: bool = False
     extra: Dict[str, str] = field(default_factory=dict)
 
     @property
     def is_mqtt_configured(self) -> bool:
         return bool((self.company_bind_code or "AIWORK88").strip())
+
+    def ensure_company_instance_id(self) -> str:
+        """Return a stable unique installation owner ID, generating one on first use."""
+        cur = (self.company_instance_id or "").strip()
+        if not cur:
+            cur = uuid.uuid4().hex[:16]
+            self.company_instance_id = cur
+        return cur
 
     def is_idle_expired(self, max_idle_days: int = DEFAULT_IDLE_REAUTH_DAYS, now: Optional[datetime] = None) -> bool:
         """Return True only when the app has been untouched for longer than max_idle_days."""
@@ -203,10 +217,20 @@ class AppConfig:
         target = env_path or get_env_file_path()
         file_values: Dict[str, str] = {}
         if target.exists():
+            raw_bytes = target.read_bytes()
+            env_text = ""
+            for enc in ("utf-8-sig", "utf-8", "cp950", "gbk"):
+                try:
+                    env_text = raw_bytes.decode(enc)
+                    break
+                except UnicodeDecodeError:
+                    continue
+            else:
+                env_text = raw_bytes.decode("utf-8", errors="replace")
             # Only load default .env into os.environ (never pollute os.environ from custom temp env_path)
             if env_path is None:
-                load_dotenv(dotenv_path=target, override=False)
-            raw = dotenv_values(target, interpolate=False)
+                load_dotenv(stream=io.StringIO(env_text), override=False)
+            raw = dotenv_values(stream=io.StringIO(env_text), interpolate=False)
             file_values = {k: (v or "") for k, v in raw.items() if k}
 
         def get(key: str, default: str = "") -> str:
@@ -226,6 +250,10 @@ class AppConfig:
             return safe_float(get(key, str(default)), default=default, min_val=min_val, max_val=max_val)
 
         ai_mode = "mock" if force_mock else get("AI_MODE", "auto")
+        raw_update_repo = get("UPDATE_REPO", DEFAULT_UPDATE_REPO).strip()
+        migrated_legacy_repo = raw_update_repo.lower() == "gintokiollos/aiwork"
+        effective_update_repo = DEFAULT_UPDATE_REPO if migrated_legacy_repo else (raw_update_repo or DEFAULT_UPDATE_REPO)
+
         cfg = cls(
             ai_mode=ai_mode,
             llm_base_url=get("LLM_BASE_URL", "https://router.gpufree.cn/v1"),
@@ -246,12 +274,13 @@ class AppConfig:
             default_tax_rate=get_float("DEFAULT_TAX_RATE", 0.05, min_val=0.0, max_val=1.0),
             enable_web_search=get("ENABLE_WEB_SEARCH", "true").strip().lower() not in ("0", "false", "no", "off"),
             quote_template_path=get("QUOTE_TEMPLATE_PATH", ""),
-            update_repo=get("UPDATE_REPO", DEFAULT_UPDATE_REPO),
+            update_repo=effective_update_repo,
             update_github_token=get("UPDATE_GITHUB_TOKEN", ""),
             auto_check_updates=get("AUTO_CHECK_UPDATES", "true").strip().lower() not in ("0", "false", "no", "off"),
             industry_profile=get("INDUSTRY_PROFILE", "full").strip().lower() or "full",
             enabled_modules=get("ENABLED_MODULES", ""),
             company_bind_code=get("COMPANY_BIND_CODE", "AIWORK88").strip().upper() or "AIWORK88",
+            company_instance_id=get("COMPANY_INSTANCE_ID", "").strip(),
             mqtt_broker_host=get("MQTT_BROKER_HOST", ""),
             mqtt_broker_port=get_int("MQTT_BROKER_PORT", 8883, min_val=1, max_val=65535),
             mqtt_ws_port=get_int("MQTT_WS_PORT", 8084, min_val=1, max_val=65535),
@@ -261,17 +290,20 @@ class AppConfig:
             last_active_at=get("LAST_ACTIVE_AT", ""),
             cctv_default_user=get("CCTV_DEFAULT_USER", ""),
             cctv_default_password=get("CCTV_DEFAULT_PASSWORD", ""),
+            minimize_to_tray=get("MINIMIZE_TO_TRAY", "true").strip().lower() not in ("0", "false", "no", "off"),
+            auto_start_on_boot=get("AUTO_START_ON_BOOT", "false").strip().lower() in ("1", "true", "yes", "on"),
         )
-        # Auto-migrate any plaintext API keys in the default runtime .env to DPAPI encrypted storage
+        # Auto-migrate plaintext API keys to DPAPI and legacy Gintokiollos/AIWORK UPDATE_REPO to triomate/AIWORK
+        needs_secret_migration = any(
+            file_values.get(k, "").strip() and not is_encrypted_secret(file_values.get(k, ""))
+            for k in SECRET_ENV_KEYS
+        )
         if (
             env_path is None
             and not force_mock
             and target.exists()
             and not os.environ.get("PYTEST_CURRENT_TEST")
-            and any(
-                file_values.get(k, "").strip() and not is_encrypted_secret(file_values.get(k, ""))
-                for k in SECRET_ENV_KEYS
-            )
+            and (needs_secret_migration or migrated_legacy_repo)
         ):
             try:
                 cfg.save_to_env(target)
@@ -318,6 +350,7 @@ class AppConfig:
             "INDUSTRY_PROFILE": str(self.industry_profile or "full").replace("\r", "").replace("\n", "").strip(),
             "ENABLED_MODULES": str(self.enabled_modules or "").replace("\r", "").replace("\n", "").strip(),
             "COMPANY_BIND_CODE": str(self.company_bind_code or "AIWORK88").replace("\r", "").replace("\n", "").strip().upper(),
+            "COMPANY_INSTANCE_ID": self.ensure_company_instance_id(),
             "MQTT_BROKER_HOST": str(self.mqtt_broker_host or "").replace("\r", "").replace("\n", "").strip(),
             "MQTT_BROKER_PORT": str(self.mqtt_broker_port),
             "MQTT_WS_PORT": str(self.mqtt_ws_port),
@@ -327,6 +360,8 @@ class AppConfig:
             "LAST_ACTIVE_AT": str(self.last_active_at or "").replace("\r", "").replace("\n", "").strip(),
             "CCTV_DEFAULT_USER": str(self.cctv_default_user or "").replace("\r", "").replace("\n", "").strip(),
             "CCTV_DEFAULT_PASSWORD": str(self.cctv_default_password or "").replace("\r", "").replace("\n", "").strip(),
+            "MINIMIZE_TO_TRAY": "true" if self.minimize_to_tray else "false",
+            "AUTO_START_ON_BOOT": "true" if self.auto_start_on_boot else "false",
         }
         lines = ["# 本機環境設定檔（由桌面工作台自動儲存，金鑰已以系統級 DPAPI 加密保護）"]
         for k, v in env_updates.items():

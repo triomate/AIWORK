@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from contextlib import contextmanager
@@ -221,6 +222,7 @@ class WorkbenchDB:
                     min_stock REAL DEFAULT 5,
                     location TEXT DEFAULT '總倉',
                     last_note TEXT DEFAULT '',
+                    photo_paths TEXT DEFAULT '',
                     updated_at TEXT NOT NULL
                 );
 
@@ -232,6 +234,7 @@ class WorkbenchDB:
                     delta REAL NOT NULL,
                     after_qty REAL NOT NULL,
                     note TEXT DEFAULT '',
+                    photo_paths TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
@@ -239,6 +242,16 @@ class WorkbenchDB:
                     mem_key TEXT PRIMARY KEY,
                     category TEXT NOT NULL,
                     summary TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS user_habits (
+                    habit_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    domain TEXT NOT NULL DEFAULT 'general',
+                    habit_key TEXT NOT NULL UNIQUE,
+                    instruction TEXT NOT NULL,
+                    source TEXT NOT NULL DEFAULT 'auto',
+                    hit_count INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
                 """
@@ -252,6 +265,12 @@ class WorkbenchDB:
                 conn.execute("ALTER TABLE products ADD COLUMN currency TEXT DEFAULT ''")
             if "cost_price" not in p_cols:
                 conn.execute("ALTER TABLE products ADD COLUMN cost_price REAL DEFAULT 0")
+            inv_cols = [r["name"] for r in conn.execute("PRAGMA table_info(inventory_items)").fetchall()]
+            if "photo_paths" not in inv_cols:
+                conn.execute("ALTER TABLE inventory_items ADD COLUMN photo_paths TEXT DEFAULT ''")
+            inv_log_cols = [r["name"] for r in conn.execute("PRAGMA table_info(inventory_logs)").fetchall()]
+            if "photo_paths" not in inv_log_cols:
+                conn.execute("ALTER TABLE inventory_logs ADD COLUMN photo_paths TEXT DEFAULT ''")
 
     # ---- Products ----
     def upsert_products(self, products: Iterable[Dict[str, Any]]) -> int:
@@ -898,10 +917,16 @@ class WorkbenchDB:
         clean_name = str(name or "").strip()
         if not clean_name:
             raise ValueError("物資名稱不可為空")
+        if not math.isfinite(float(delta)):
+            raise ValueError("變動數量必須為有效數字")
+        if set_qty is not None and not math.isfinite(float(set_qty)):
+            raise ValueError("盤點數量必須為有效數字")
+        if min_stock is not None and not math.isfinite(float(min_stock)):
+            raise ValueError("安全庫存必須為有效數字")
         now = datetime.now().isoformat(timespec="seconds")
         with self.connect() as conn:
             row = conn.execute(
-                "SELECT * FROM inventory_items WHERE name = ?", (clean_name,)
+                "SELECT * FROM inventory_items WHERE LOWER(name) = LOWER(?)", (clean_name,)
             ).fetchone()
             if row:
                 item_id = int(row["item_id"])
@@ -969,6 +994,64 @@ class WorkbenchDB:
         with self.connect() as conn:
             conn.execute("DELETE FROM inventory_items WHERE item_id = ?", (int(item_id),))
 
+    def attach_inventory_photos(
+        self,
+        item_id: int,
+        new_paths: List[str],
+        note: str = "",
+    ) -> Dict[str, Any]:
+        """Append permanent photo paths to an inventory item and record an audit log entry."""
+        clean_new = [str(p).strip() for p in new_paths if str(p).strip()]
+        if not clean_new:
+            raise ValueError("未提供有效照片路徑")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM inventory_items WHERE item_id = ?", (int(item_id),)
+            ).fetchone()
+            if not row:
+                raise ValueError(f"找不到物資編號 #{item_id}")
+            existing: List[str] = []
+            raw_existing = str(row["photo_paths"] or "").strip()
+            if raw_existing:
+                try:
+                    parsed = json.loads(raw_existing)
+                    if isinstance(parsed, list):
+                        existing = [str(x) for x in parsed if str(x).strip()]
+                except Exception:
+                    existing = [raw_existing]
+            merged = list(existing)
+            for p in clean_new:
+                if p not in merged:
+                    merged.append(p)
+            conn.execute(
+                """
+                UPDATE inventory_items
+                SET photo_paths = ?, last_note = CASE WHEN ? != '' THEN ? ELSE last_note END, updated_at = ?
+                WHERE item_id = ?
+                """,
+                (json.dumps(merged, ensure_ascii=False), note.strip(), note.strip(), now, int(item_id)),
+            )
+            conn.execute(
+                """
+                INSERT INTO inventory_logs (item_id, item_name, action, delta, after_qty, note, photo_paths, created_at)
+                VALUES (?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    int(item_id),
+                    str(row["name"]),
+                    f"匯入照片 (+{len(clean_new)}張)",
+                    float(row["quantity"] or 0.0),
+                    note.strip() or f"匯入 {len(clean_new)} 張庫存照片",
+                    json.dumps(clean_new, ensure_ascii=False),
+                    now,
+                ),
+            )
+            saved = conn.execute(
+                "SELECT * FROM inventory_items WHERE item_id = ?", (int(item_id),)
+            ).fetchone()
+            return dict(saved)
+
     # ------------------------------------------------------------------
     # Cross-Module Workspace Memory (Self-Learning)
     # ------------------------------------------------------------------
@@ -993,3 +1076,66 @@ class WorkbenchDB:
                 "SELECT * FROM workspace_memory ORDER BY updated_at DESC"
             ).fetchall()
             return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Persistent User Habits & Preference Learning
+    # ------------------------------------------------------------------
+    def record_user_habit(
+        self,
+        domain: str,
+        habit_key: str,
+        instruction: str,
+        source: str = "auto",
+    ) -> Dict[str, Any]:
+        clean_domain = str(domain or "general").strip() or "general"
+        clean_key = str(habit_key or "").strip()[:120]
+        clean_inst = str(instruction or "").strip()[:300]
+        clean_src = "user" if str(source).strip().lower() == "user" else "auto"
+        if not clean_key or not clean_inst:
+            raise ValueError("習慣鍵與內容不可為空")
+        now = datetime.now().isoformat(timespec="seconds")
+        with self.connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO user_habits (domain, habit_key, instruction, source, hit_count, updated_at)
+                VALUES (?, ?, ?, ?, 1, ?)
+                ON CONFLICT(habit_key) DO UPDATE SET
+                    domain = excluded.domain,
+                    instruction = excluded.instruction,
+                    source = CASE WHEN user_habits.source = 'user' THEN 'user' ELSE excluded.source END,
+                    hit_count = user_habits.hit_count + 1,
+                    updated_at = excluded.updated_at
+                """,
+                (clean_domain, clean_key, clean_inst, clean_src, now),
+            )
+            row = conn.execute(
+                "SELECT * FROM user_habits WHERE habit_key = ?", (clean_key,)
+            ).fetchone()
+            return dict(row)
+
+    def list_user_habits(self, domain: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
+        with self.connect() as conn:
+            if domain:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM user_habits
+                    WHERE domain = ? OR domain = 'general'
+                    ORDER BY CASE WHEN source = 'user' THEN 0 ELSE 1 END, hit_count DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (domain.strip(), int(limit)),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM user_habits
+                    ORDER BY CASE WHEN source = 'user' THEN 0 ELSE 1 END, hit_count DESC, updated_at DESC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def delete_user_habit(self, habit_id: int) -> None:
+        with self.connect() as conn:
+            conn.execute("DELETE FROM user_habits WHERE habit_id = ?", (int(habit_id),))
