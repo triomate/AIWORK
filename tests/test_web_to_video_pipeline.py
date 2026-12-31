@@ -550,7 +550,8 @@ def test_web_search_bing_direct_url_429_cooldown_and_ttl_cache(monkeypatch):
 
     # 2. Google News 429 triggers cooldown without failing when Bing returns results; repeat query hits cache
     calls = {"bing": 0, "gnews": 0}
-    adapter = WebSearchAdapter()
+    # verify_urls=False keeps the stubbed URL from being probed against the real internet
+    adapter = WebSearchAdapter(verify_urls=False)
 
     def _fake_bing(query, keywords, limit, channel_label="新聞動態", web_mode=False):
         calls["bing"] += 1
@@ -574,6 +575,9 @@ def test_web_search_bing_direct_url_429_cooldown_and_ttl_cache(monkeypatch):
 
     monkeypatch.setattr(adapter, "_fetch_bing_rss", _fake_bing)
     monkeypatch.setattr(adapter, "_fetch_google_news_rss", _fake_gnews_429)
+    # Stay hermetic: without this stub a live DuckDuckGo hit on macaodaily.com returns real
+    # results (first one being the domain root) and the stubbed Bing item is never reached.
+    monkeypatch.setattr(adapter, "_fetch_duckduckgo_html", lambda *a, **kw: [])
 
     items1, warns1 = adapter.search(["節能"], online_enabled=True, channel_filter="新聞動態", max_results=10, target_sites=["macaodaily.com"])
     assert len(items1) >= 1
@@ -676,4 +680,3 @@ def test_direct_youtube_video_search_and_never_uses_gnews_wrapper(monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
-
