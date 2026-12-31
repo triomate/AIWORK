@@ -246,6 +246,11 @@ def test_r3_m5_and_m6_video_adapter_poller_no_url_and_task_id_quoting(
 
     class _SpecialIdHandler(BaseHTTPRequestHandler):
         def do_POST(self):
+            # Drain the request body first: replying and closing with unread bytes makes
+            # Windows answer the client with RST (WinError 10053), which flakes under load.
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
